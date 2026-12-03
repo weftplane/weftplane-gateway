@@ -1,0 +1,92 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  commit-lint:
+    # Push only: PR checkouts are merge commits, which can never match (M-1).
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # push-side HEAD-only check (N-1); the dco job uses depth 0
+      - name: Lint latest commit (subject + DCO)
+        run: |
+          fail=0
+          subject="$(git log -1 --pretty=%s)"
+          echo "Latest commit subject: ${subject}"
+          printf '%s' "${subject}" | grep -Eq '^(feat|fix|docs|chore|refactor|test|ci|build|perf|revert)(\(.+\))?(!)?: .+' || {
+            echo "::error title=commit-lint::Subject does not follow Conventional Commits: $subject"
+            fail=1
+          }
+          printf '%s' "$(git log -1 --pretty=%b)" | grep -q '^Signed-off-by: ' || {
+            echo "::error title=commit-lint::Latest commit is missing a DCO sign-off (git commit -s)"
+            fail=1
+          }
+          exit $fail
+
+  dco:
+    # PR check: every non-merge commit in the PR must carry a Signed-off-by
+    # trailer, verified from git history (L-4).
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check DCO sign-offs
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          fail=0
+          for c in $(git log --no-merges --pretty=%H "origin/$BASE_REF..HEAD"); do
+            git show -s --format=%b "$c" | grep -q '^Signed-off-by: ' || {
+              echo "::error title=dco::Commit ${c} is missing a DCO sign-off (git commit -s)"
+              fail=1
+            }
+          done
+          exit $fail
+
+  go-build-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+
+  docker-build:
+    # Build (no push) so Dockerfile breakage cannot survive green CI
+    # (Phase-2 F-A class: build context missing files the build needs).
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build image
+        run: docker build .

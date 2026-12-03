@@ -1,0 +1,56 @@
+# weftplane-gateway — v1.0.0
+
+Inference and agent-traffic gateway: policy routing, metering, leases.
+
+## Added
+
+- Policy-constrained failover routing with circuit breakers and budget
+  guards; budget reservation engine across release-project and workspace
+  scopes.
+- Pin-checked MCP proxy with per-tool allowlist; A2A v0.3.0 lease-anchored
+  forwarding with hop guard and origin attribution.
+- usage.v1 emitter with a redaction chokepoint (model, region, currency,
+  budget scopes, attempt status scrubbed) and batching; durable Postgres
+  usage outbox with idempotency dedup on `/v1/infer` (D-gw-08).
+- Credential exchange (§5.8.5) with distinct per-kind failures; lease
+  registry with ES256 mint/verify; `lease.v1.Refresh` over mTLS on :9443;
+  AgentRelease digest watcher drives the refresh path.
+- Runtime-policy pull client gated on the compiled document; lens
+  usage-v1 ingest sink with terminal per-record rejects per the Lens
+  202 ack.
+- Ops `/metrics` exporter for emitter and outbox counters; env-backed
+  provider key reader with TTL cache; IP-pinned range-checked egress
+  transport (SSRF guard).
+
+## Fixed
+
+- Decompressed response streams are bounded (4 MiB manifest budget on
+  the agent side; gateway bound on its own leg) — no unbounded gunzip.
+- Emit/flush failures now warn loudly: a silent dead sink is invisible
+  no more; outbox derives partition months from UTC.
+- Fixed-width 32-byte JWK coordinates; policy docs naming a foreign
+  release are refused.
+- Lens ingest URL defaults to the canonical path (pathless URLs no
+  longer 404 silently); ingest namespace/port parametrized in the chart.
+
+## Fixed
+
+- A stale budget window no longer permanently bricks a scope: the
+  stale-deny path re-stamps the counter view so the next request has a
+  live window while reserved tallies survive.
+- Passthrough streaming forces usage reporting
+  (`stream_options.include_usage`) so settle can never release a
+  billed stream.
+
+## Security
+
+- Per-surface lease audiences are enforced — model, mcp, and a2a
+  routes each require their own audience and fail closed (403
+  `audience-not-granted`) before any handler or policy evaluation.
+- `/v1/token/exchange` is per-source rate-limited (default 10/min,
+  `WFP_EXCHANGE_RATE_PER_MIN`).
+- Route/stream problem details are safe summaries per slug — dial
+  failures no longer wrap the full upstream URL into the 502 detail.
+- Credential redaction covers the hyphenated OpenAI key forms
+  (`sk-proj-`, `sk-svcacct-`), identical to the lens redaction deny
+  set.

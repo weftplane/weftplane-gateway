@@ -1,0 +1,19 @@
+# Binaries and build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Go
+/vendor/
+
+# Test and coverage artifacts
+coverage.txt
+coverage.html
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

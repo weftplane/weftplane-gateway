@@ -1,0 +1,190 @@
+# Values per docs/design-gateway.md §9 (resources 500m/512Mi requests,
+# 2 CPU/1 Gi limits; replicas 2 with PDB minAvailable 1).
+replicaCount: 2
+
+image:
+  repository: ghcr.io/weftplane/weftplane-gateway
+  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Ports per docs/design-gateway.md §5.1: 8443 = agent/Studio token-auth
+# listener (TLS, lease tokens — never mTLS), 9443 = internal ConnectRPC
+# (mTLS sa/*), 8081 = ops (/healthz /readyz /metrics).
+agentPort: 8443
+internalPort: 9443
+opsPort: 8081
+
+service:
+  type: ClusterIP
+  agentPort: 8443
+  internalPort: 9443
+  opsPort: 8081
+
+# Gateway's ServiceAccount — sa/gateway (SPIFFE
+# spiffe://weftplane/ns/weftplane/sa/gateway, §7.6). RBAC is deny-by-default
+# and grants exactly what the shipped code paths use — today: TokenReview
+# create (the /v1/token/exchange service-account path) and agentreleases
+# get/list/watch (the digest watcher). The rest of §7.6 (agentdefinitions,
+# mpcartifacts, weftplane-keys secrets) is NOT granted; it lands with the
+# code paths that call for it.
+serviceAccount:
+  name: ""
+  create: true
+
+# TLS terminating on 8443/9443: cert/key from pre-provisioned secrets
+# (platform CA). Leave agentTls.secretName empty to serve 8443 plaintext
+# (local development only — the process logs a warning). internalTls needs
+# both server keypair and the client CA bundle verifying sa/* callers
+# (mTLS); the client CA may name a second secret's key.
+agentTls:
+  secretName: ""
+internalTls:
+  secretName: ""
+  clientCASecret: ""
+  clientCAKey: ca.crt
+
+# Lease signing keys (§5.8): the gateway's own ES256 mint/verify
+# keys. The chart names a pre-provisioned Secret — private key material
+# NEVER renders from values. currentKey/previousKey select the keys
+# within it (90-day dual-key overlap: current signs, both verify).
+# Requires postgres.host (durable leases, §4.1) and clusterName to be
+# set; the deployment mounts the secret 0400 via the default SA-token
+# posture (automount turns on for the watcher + TokenReview).
+leaseKeys:
+  secretName: ""
+  currentKey: "current.pem"
+  previousKey: "" # set only during a rotation window
+
+# The cluster's own name — the first segment of release_refs this
+# gateway serves (refs naming another cluster never verify). Required
+# with leaseKeys.secretName.
+clusterName: ""
+
+# 9443 caller allowlist override (§5.8): ns/<ns>/sa/<name> entries
+# (namespace-pinned) or sa/<name> (any namespace), comma-separated.
+# Default: the operator's agentrelease-controller only.
+internalAllowedSAs: ""
+
+# Provider key custody (§7.2): keys live in the management cluster in
+# namespace `weftplane-keys` (one Secret per (workspace, provider) —
+# wp-{workspace}-{provider}, labeled weftplane.io/gateway-credential+
+# workspace-id) or via ESO. The chart only names the namespace the vault
+# reader watches; it never renders key material.
+keysNamespace: weftplane-keys
+
+# Upstream platform endpoints (§7.7 egress). Empty = the corresponding
+# client is unavailable and enforcement fails closed (fail-closed posture).
+gate:
+  url: "" # runtimepolicy.v1 pull — e.g. gate.weftplane-system.svc:9443
+  # Client identity for the pull: a pre-provisioned Secret (tls.crt/
+  # tls.key) holding a CN-ONLY leaf, CN=sa/gateway. The gate's peerctx
+  # matches the principal byte-exactly (first URI SAN else CN), so a
+  # spiffe-URI leaf would require the gate's policyClients value to
+  # carry the FULL URI string instead.
+  clientCertSecret: ""
+  # Secret (caKey below) with the CA verifying the gate's serving cert.
+  caSecret: ""
+  caKey: ca.crt
+core:
+  url: "" # decision events — Gateway→Core push
+lens:
+  # Full ingest endpoint INCLUDING the path — e.g.
+  # http://lens-ingest.lens.svc:4318/v1/ingest/usage (bare JSON array,
+  # 202 ack). A pathless URL defaults to the canonical ingest path in
+  # the sink; an explicit path is honored verbatim.
+  ingestURL: ""
+  # Per-cluster ingest token (design-lens §7.1) — read from a Secret at
+  # key `token`; empty = no Authorization header (dev posture).
+  ingestTokenSecret: ""
+  # §7.7 egress targets the lens-ingest service. Defaults are the design
+  # posture (weftplane-system:443); dev placements override (e.g.
+  # namespace lens, plaintext 4318).
+  ingestNamespace: "" # defaults to weftplane-system
+  ingestPort: 0 # defaults to 443
+
+# Data layer: Postgres `gateway` schema via the Gateway's own DB role.
+# Unset: in-memory budget/metering state only (reservations do not
+# survive replica restarts).
+postgres:
+  host: ""
+  port: 5432
+  database: ""
+  credentialsSecret: ""
+  # Namespace holding the Postgres endpoint — when set, the NetworkPolicy
+  # egress allow is scoped to it; unset (default), the rule is an explicit
+  # any-destination allow on the DB port (the host is usually a DNS name,
+  # which NetworkPolicy cannot express).
+  networkNamespace: ""
+
+# Runtime feature flags (§9) — the platform FeatureFlag ConfigMap
+# overrides these chart-level defaults.
+features:
+  mcpProxy: true
+  a2a: true
+  directPath: true # Gate-pack-deniable (§11)
+
+# Rate-limit defaults (§7.5) — per-replica, chart-exposed (no code-path
+# constants). Per-minute buckets.
+rateLimits:
+  modelPerWorkspace: 600
+  modelPerRelease: 120
+  modelTokensPerMinute: 400000
+  concurrentPerRelease: 10
+  concurrentPerWorkspace: 200
+  mcpPerWorkspace: 300
+  mcpPerRelease: 60
+  a2aPerWorkspace: 120
+  exchangePerCaller: 30
+
+# Body capture default (off; §7.4). Workspace opt-in rides the
+# compiled policy (wfpolicy/v1 telemetry.bodyCapture) — this value only
+# sets the deny-side default for leases with no policy.
+bodyCaptureDefault: false
+
+# Egress allowlist for provider APIs (§7.7 per-adapter egress; air-gapped
+# installs may mirror these endpoints). Entries are "host:443" or
+# CIDR-annotated service names; default opens the three compiled-in
+# providers.
+providerEgress:
+  - api.anthropic.com:443
+  - api.openai.com:443
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+probes:
+  livenessPath: /healthz
+  readinessPath: /readyz
+
+# Default-deny both directions in weftplane-system with the §7.7 allows.
+# Set to false when a cluster-wide default-deny policy already governs
+# the namespace (avoid double policy).
+networkPolicy:
+  enabled: true
+  dnsPorts: [53, 853]
+  # Studio namespaces (H-2(b)): the studio presents its projected
+  # service-account token (aud weftplane-gateway) at the token-auth
+  # listener, so its namespace is admitted to the agent port by explicit
+  # allowlist entry. The studio is not an agent namespace and must not
+  # wear the agent-namespace label.
+  studioIngressNamespaces: []
+  # Namespaces hosting the Gate and Core services the gateway pulls
+  # policy from and dials at :9443 (§5.8, §7.7). The chart cannot know
+  # where the platform control plane is installed: deployments that
+  # co-locate it with the gateway (single-namespace dev, weftplane)
+  # add that namespace here. NetworkPolicy cannot express DNS names,
+  # so the namespace is the boundary the design names.
+  gateCoreEgressNamespaces:
+    - weftplane-system
+  # Control-plane CIDR for the AgentRelease watcher + TokenReview calls
+  # (443) when lease keys are wired. NetworkPolicy cannot express the
+  # kubernetes.default DNS name on all CNIs; set the apiserver service
+  # CIDR explicitly.
+  apiServerCIDR: ""

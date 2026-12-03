@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weftplane.io/schemas/gateway/decision/v1.json",
+  "title": "io.weftplane.gateway.decision CloudEvent",
+  "description": "PROPOSED v1 — low-volume enforcement-fact events delivered to Core's C11 hub (design-gateway.md §5.5). Denies, fail-closed events, SSRF blocks, and policy-constrained failover refusals only — not per-request metering (that is usage.v1). CloudEvents 1.0 envelope, wefteventversion: 1. Policy *decisions* belong to Gate's policy.decided (C5/C6, A2 split); this event records the Gateway's enforcement fact and carries decisionId when one exists.",
+  "type": "object",
+  "required": ["specversion", "type", "id", "source", "time", "wefteventversion", "data"],
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "type": { "const": "io.weftplane.gateway.decision" },
+    "id": { "type": "string", "format": "uuid" },
+    "source": { "type": "string", "const": "weftplane://gateway" },
+    "time": { "type": "string", "format": "date-time" },
+    "wefteventversion": { "const": 1 },
+    "datacontenttype": { "const": "application/json" },
+    "data": {
+      "type": "object",
+      "required": ["outcome", "reason", "request_id", "class"],
+      "properties": {
+        "outcome": { "enum": ["denied", "blocked", "failed_over", "fail_closed"] },
+        "reason": { "type": "string", "description": "Rule/slug — e.g. s2.3.metadata-range, budget-exceeded, a2a-max-hops, policy-unavailable." },
+        "class": { "enum": ["model", "mcp", "a2a", "auth"] },
+        "request_id": { "type": "string" },
+        "lease_id": { "type": ["string", "null"] },
+        "release_digest": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" },
+        "decision_id": { "type": ["string", "null"], "description": "Gate's policy.decided id when one exists (§5.5)." },
+        "detail": { "type": "object", "additionalProperties": true, "description": "Sanitized; never prompt/response bodies or credential material (§7.4)." }
+      }
+    }
+  }
+}

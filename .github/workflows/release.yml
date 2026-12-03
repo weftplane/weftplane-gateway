@@ -1,0 +1,72 @@
+name: release
+
+# Build and push the container image to GHCR on version tags.
+# Phase 6 hardening (deliberately absent): cosign keyless image signing and
+# SBOM attestation attach to this workflow per the platform supply-chain plan.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          # §7.8 multi-arch parity with operator (D-op-14): BUILDPLATFORM
+          # builders keep it emulation-free.
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # Bare-semver tags belong to the OCI chart (same-name GHCR package
+          # shares one tag namespace — images push v-tags + latest only).
+          tags: |
+            ghcr.io/weftplane/weftplane-gateway:${{ github.ref_name }}
+            ghcr.io/weftplane/weftplane-gateway:latest
+
+  publish-chart:
+    name: Publish Helm chart to GHCR (OCI)
+    needs: build-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+
+      - name: Log in to GHCR
+        run: |
+          echo "${GH_TOKEN}" | helm registry login ghcr.io --username "$GH_USER" --password-stdin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_USER: ${{ github.actor }}
+
+      - name: Package and push chart
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          helm lint chart
+          helm package chart --version "$ver" --app-version "$ver"
+          helm push "weftplane-gateway-${ver}.tgz" "oci://ghcr.io/weftplane"

@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weftplane.io/schemas/gateway/usage/v1.json",
+  "title": "Weftplane Gateway usage.v1 attribution record",
+  "description": "PROPOSED v1 — the C8 producer contract Lens ingests (design-gateway.md §5.5). One record per provider attempt, MCP tool call, and A2A hop. Attribute names align with C9's llm.call/tool.call semantic conventions; the set is surfaced to the lead maintainer for ruling before finalization (cross-stream contract, Lens hard dependency §5). Additive within a major version; breaking changes bump the major. Post-redaction-hook only (§7.4): never carries Authorization material, provider keys, lease tokens, or bodies (bodies only under workspace bodyCapture opt-in, scrubbed, and never in this record — bodies ride OTel only where policy allows). The provider is class-conditional (model ⇒ anthropic|openai|azure-openai; mcp ⇒ mcp; a2a ⇒ a2a — enforced by the allOf constraints below); tokens_in/tokens_out are required ≥0 integers for every class — mcp records are always 0 (tool calls carry no token usage), a2a records carry the peer-reported X-WFP-Usage-In/Out values when present, else 0 (meter==bill per class); no separate peer-target field in v1 — class discriminates.",
+  "type": "object",
+  "required": [
+    "usage_schema_version",
+    "time",
+    "request_id",
+    "class",
+    "workspace_id",
+    "release",
+    "provider",
+    "model",
+    "tokens_in",
+    "tokens_out",
+    "usage_source"
+  ],
+  "properties": {
+    "usage_schema_version": { "const": 1 },
+    "time": { "type": "string", "format": "date-time" },
+    "request_id": { "type": "string", "description": "X-Request-Id; correlates to Core/Gate audit chains." },
+    "trace_id": { "type": "string", "description": "W3C traceparent trace-id (client-supplied or gateway-generated)." },
+    "class": { "enum": ["model", "mcp", "a2a"] },
+    "workspace_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "release": {
+      "type": "object",
+      "required": ["cluster", "namespace", "name", "digest"],
+      "properties": {
+        "cluster": { "type": "string" },
+        "namespace": { "type": "string" },
+        "name": { "type": "string" },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
+    "lease_id": { "type": "string", "format": "uuid" },
+    "provider": {
+      "type": "string",
+      "description": "Class-conditional (Lens ruling 2026-11-21) — constrained per class by the allOf block below."
+    },
+    "model": { "type": "string" },
+    "region": { "type": ["string", "null"] },
+    "tokens_in": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Required for every class (Lens ruling 2026-11-21): model = provider-reported/estimated input tokens; mcp = always 0; a2a = peer-reported X-WFP-Usage-In when present, else 0."
+    },
+    "tokens_out": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Required for every class (Lens ruling 2026-11-21): model = provider-reported/estimated output tokens; mcp = always 0; a2a = peer-reported X-WFP-Usage-Out when present, else 0."
+    },
+    "cache_read_tokens": { "type": "integer", "minimum": 0, "default": 0 },
+    "cache_write_tokens": { "type": "integer", "minimum": 0, "default": 0 },
+    "usage_source": {
+      "enum": ["provider-reported", "estimated"],
+      "description": "estimated records are a flagged fallback (§3.4); the 5% accuracy test excludes them."
+    },
+    "attempts": {
+      "type": "array",
+      "description": "Per-attempt detail; every billed attempt appears (D-gw-04 meter == bill).",
+      "items": {
+        "type": "object",
+        "required": ["provider", "model", "status", "tokens_in", "tokens_out"],
+        "properties": {
+          "provider": { "type": "string" },
+          "model": { "type": "string" },
+          "status": { "type": "string", "description": "The emitted set (Lens ruling 2026-11-21: the description follows the code — grep-verified): ok | failed | rejected | untranslatable | skipped_breaker_open. Sanitized — no provider error bodies." },
+          "tokens_in": { "type": "integer", "minimum": 0 },
+          "tokens_out": { "type": "integer", "minimum": 0 },
+          "provider_request_id": { "type": "string" },
+          "latency_ms": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "cost": {
+      "type": ["object", "null"],
+      "required": ["currency", "amount_micros", "price_table_version"],
+      "properties": {
+        "currency": { "type": "string", "default": "USD" },
+        "amount_micros": { "type": "integer", "minimum": 0 },
+        "price_table_version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "enforcement": {
+      "type": "object",
+      "required": ["mode", "budget_scopes"],
+      "properties": {
+        "mode": { "enum": ["gateway", "direct"], "description": "direct = release opt-out (D-gw-01); metering labels the attribution gap (§5.3)." },
+        "budget_scopes": { "type": "array", "items": { "type": "string" } },
+        "failover": { "type": "boolean", "default": false },
+        "rate_limited": { "type": "boolean", "default": false }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "class": { "const": "model" } }, "required": ["class"] },
+      "then": { "properties": { "provider": { "enum": ["anthropic", "openai", "azure-openai"] } } }
+    },
+    {
+      "if": { "properties": { "class": { "const": "mcp" } }, "required": ["class"] },
+      "then": { "properties": { "provider": { "const": "mcp" } } }
+    },
+    {
+      "if": { "properties": { "class": { "const": "a2a" } }, "required": ["class"] },
+      "then": { "properties": { "provider": { "const": "a2a" } } }
+    }
+  ]
+}

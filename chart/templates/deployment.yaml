@@ -1,0 +1,220 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-gateway.fullname" . }}
+  labels:
+    {{- include "weftplane-gateway.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "weftplane-gateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-gateway.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "weftplane-gateway.serviceAccountName" . }}
+      {{- if .Values.leaseKeys.secretName }}
+      # Explicit true at pod level: the pod field overrides a
+      # pre-created SA's explicit false, so a stale SA cannot silently
+      # strip the TokenReview/watcher credential.
+      automountServiceAccountToken: true
+      {{- else }}
+      # No lease watcher wired — the process needs no API access (§7.6
+      # grants attach with the waves that use them).
+      automountServiceAccountToken: false
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Secret volume files render root-owned; without fsGroup the
+        # 0400 lease keys are unreadable by the container UID and the
+        # pod CrashLoops at startup (the kubelet renders them
+        # group-readable 0440 with this set).
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: AGENT_PORT
+              value: {{ .Values.agentPort | quote }}
+            - name: INTERNAL_PORT
+              value: {{ .Values.internalPort | quote }}
+            - name: OPS_PORT
+              value: {{ .Values.opsPort | quote }}
+            - name: WFP_KEYS_NAMESPACE
+              value: {{ .Values.keysNamespace | quote }}
+            {{- if .Values.gate.url }}
+            {{- $gateCert := required "gate.clientCertSecret is required when gate.url is set (the gate's 9443 is mTLS-only)" .Values.gate.clientCertSecret }}
+            {{- $gateCA := required "gate.caSecret is required when gate.url is set" .Values.gate.caSecret }}
+            - name: WFP_GATE_URL
+              value: {{ .Values.gate.url | quote }}
+            - name: WFP_GATE_CLIENT_CERT
+              value: /etc/weftplane-gateway/gate-client/tls.crt
+            - name: WFP_GATE_CLIENT_KEY
+              value: /etc/weftplane-gateway/gate-client/tls.key
+            - name: WFP_GATE_CA
+              value: /etc/weftplane-gateway/gate-ca/{{ .Values.gate.caKey }}
+            {{- end }}
+            {{- if .Values.core.url }}
+            - name: WFP_CORE_URL
+              value: {{ .Values.core.url | quote }}
+            {{- end }}
+            {{- if .Values.lens.ingestURL }}
+            - name: WFP_LENS_INGEST_URL
+              value: {{ .Values.lens.ingestURL | quote }}
+            {{- end }}
+            {{- if .Values.lens.ingestTokenSecret }}
+            - name: WFP_LENS_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.lens.ingestTokenSecret }}
+                  key: token
+            {{- end }}
+            {{- if .Values.postgres.host }}
+            - name: WFP_PG_HOST
+              value: {{ .Values.postgres.host | quote }}
+            - name: WFP_PG_PORT
+              value: {{ .Values.postgres.port | quote }}
+            - name: WFP_PG_DATABASE
+              value: {{ .Values.postgres.database | quote }}
+            - name: WFP_PG_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "postgres.credentialsSecret required when postgres.host is set" .Values.postgres.credentialsSecret }}
+                  key: username
+            - name: WFP_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "postgres.credentialsSecret required when postgres.host is set" .Values.postgres.credentialsSecret }}
+                  key: password
+            {{- end }}
+            {{- if .Values.agentTls.secretName }}
+            - name: WFP_AGENT_TLS_CERT
+              value: /etc/weftplane-gateway/agent-tls/tls.crt
+            - name: WFP_AGENT_TLS_KEY
+              value: /etc/weftplane-gateway/agent-tls/tls.key
+            {{- end }}
+            {{- if .Values.internalTls.secretName }}
+            - name: WFP_INTERNAL_TLS_CERT
+              value: /etc/weftplane-gateway/internal-tls/tls.crt
+            - name: WFP_INTERNAL_TLS_KEY
+              value: /etc/weftplane-gateway/internal-tls/tls.key
+            {{- if .Values.internalTls.clientCASecret }}
+            - name: WFP_INTERNAL_CLIENT_CA
+              value: /etc/weftplane-gateway/internal-ca/{{ .Values.internalTls.clientCAKey }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.leaseKeys.secretName }}
+            - name: WFP_LEASE_KEY_CURRENT
+              value: /etc/weftplane-gateway/lease-keys/{{ .Values.leaseKeys.currentKey }}
+            {{- if .Values.leaseKeys.previousKey }}
+            - name: WFP_LEASE_KEY_PREVIOUS
+              value: /etc/weftplane-gateway/lease-keys/{{ .Values.leaseKeys.previousKey }}
+            {{- end }}
+            - name: WFP_CLUSTER_NAME
+              value: {{ required "clusterName is required when leaseKeys.secretName is set" .Values.clusterName | quote }}
+            {{- if .Values.internalAllowedSAs }}
+            - name: WFP_INTERNAL_ALLOWED_SAS
+              value: {{ .Values.internalAllowedSAs | quote }}
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: agent
+              containerPort: {{ .Values.agentPort }}
+              protocol: TCP
+            - name: internal
+              containerPort: {{ .Values.internalPort }}
+              protocol: TCP
+            - name: ops
+              containerPort: {{ .Values.opsPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: ops
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readinessPath }}
+              port: ops
+          volumeMounts:
+            {{- if .Values.agentTls.secretName }}
+            - name: agent-tls
+              mountPath: /etc/weftplane-gateway/agent-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.internalTls.secretName }}
+            - name: internal-tls
+              mountPath: /etc/weftplane-gateway/internal-tls
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.internalTls.secretName .Values.internalTls.clientCASecret }}
+            - name: internal-ca
+              mountPath: /etc/weftplane-gateway/internal-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.leaseKeys.secretName }}
+            - name: lease-keys
+              mountPath: /etc/weftplane-gateway/lease-keys
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.gate.url .Values.gate.clientCertSecret }}
+            - name: gate-client
+              mountPath: /etc/weftplane-gateway/gate-client
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.gate.url .Values.gate.caSecret }}
+            - name: gate-ca
+              mountPath: /etc/weftplane-gateway/gate-ca
+              readOnly: true
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        {{- if .Values.agentTls.secretName }}
+        - name: agent-tls
+          secret:
+            secretName: {{ .Values.agentTls.secretName }}
+        {{- end }}
+        {{- if .Values.internalTls.secretName }}
+        - name: internal-tls
+          secret:
+            secretName: {{ .Values.internalTls.secretName }}
+        {{- end }}
+        {{- if and .Values.internalTls.secretName .Values.internalTls.clientCASecret }}
+        - name: internal-ca
+          secret:
+            secretName: {{ .Values.internalTls.clientCASecret }}
+        {{- end }}
+        {{- if .Values.leaseKeys.secretName }}
+        - name: lease-keys
+          secret:
+            secretName: {{ .Values.leaseKeys.secretName }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and .Values.gate.url .Values.gate.clientCertSecret }}
+        - name: gate-client
+          secret:
+            secretName: {{ .Values.gate.clientCertSecret }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and .Values.gate.url .Values.gate.caSecret }}
+        - name: gate-ca
+          secret:
+            secretName: {{ .Values.gate.caSecret }}
+        {{- end }}

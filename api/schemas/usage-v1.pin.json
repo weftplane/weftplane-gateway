@@ -1,0 +1,17 @@
+{
+  "source_repo": "weftplane-lens",
+  "source_sha": "b31fa9bb973c39e4b7c8c9fdef263bcb386a298c",
+  "files": {
+    "api/schemas/usage-v1.json": "566a691882353c784c3c31ba342d61c98673ccaeccea8d8805bbbedb7258eed8",
+    "api/fixtures/usage-v1/valid/model-full.json": "c6eafa97a405021b95b655821511440f3e24a400a9d13f568c8cd9f04ee01e9f",
+    "api/fixtures/usage-v1/valid/mcp-minimal.json": "c79606248d7d45e9961e99d9107e88c4a513fcedb62efbb5ade6ae210ee76440",
+    "api/fixtures/usage-v1/valid/a2a-estimated.json": "12c41a21563eda471709fb46f6034b44ecbc1a129f64be5a499bd5b1fc7e3bac",
+    "api/fixtures/usage-v1/invalid/missing-required.json": "ffaaef79f652157c935d5a618f497652a356d9c46f5167c91abca7f5c49f488f",
+    "api/fixtures/usage-v1/invalid/bad-digest.json": "cb8466fa499b75441e33dca1b1003fd57c079b257dc2c2c2fb5b3c723454039d",
+    "api/fixtures/usage-v1/invalid/provider-class-mismatch.json": "be970fc58f4f685b83156c0ba2163e4718d0118708626749060e24bc1c20f302",
+    "api/fixtures/usage-v1/invalid/negative-tokens.json": "fe2a7062050637e653efb3f7c703fd802fd0725e4d85b01e0781ee18bed0f8a4",
+    "api/fixtures/usage-v1/invalid/unknown-major.json": "67e847a8d699f05f4fd29af2038a8f486d1084bcdaf63321085145611a9ab633",
+    "api/fixtures/usage-v1/invalid/bad-usage-source.json": "10e3d96e6460e9f27d33578d5679fd1eec1d9bea15387a2bcf9f62180cdfa324",
+    "api/fixtures/usage-v1/invalid/records.ndjson": "1ae5034083733fc7525b9389870225b26c1b835f66f1387efbc5c5ba13fbd276"
+  }
+}

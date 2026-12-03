@@ -1,0 +1,50 @@
+// Weftplane Gateway lease service (design-gateway §5.8, F-gw-5).
+//
+// Served on the internal :9443 ConnectRPC listener (mTLS, identity sa/*):
+// the Operator's agentrelease-controller is the lease refresher (§5.8,
+// every 10 min — inside the 15-min token TTL), vouching for a release it
+// observes; the Gateway verifies the caller's mTLS identity and the
+// CR-observed AgentRelease digest, mints a lease-scoped token, and
+// returns it for the wp-gw-lease-{name} Secret (kubelet volume
+// propagation). This is the one Gateway surface an Operator dials; the
+// runtime-policy pull (Gate serves) and the decision-event push (Core's
+// hub ingests) are the Gateway's *outbound* :9443 calls and are proto
+// contracts of those components.
+//
+// Codegen note: Go bindings generate with the lease-service wave (M4a A5);
+// until then this file is the contract and internal/ types mirror it.
+syntax = "proto3";
+
+package weftplane.gateway.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/weftplane/weftplane-gateway/internal/leasev1;leasev1";
+
+service LeaseService {
+  // Refresh mints a fresh lease-scoped token for one release instance
+  // (§5.8): TTL ≤ 15 min, ES256, kid-rotated, audience-bound, invalid on
+  // lease removal. Denied for unknown/terminal releases — fail closed
+  // (D-gw-01): a release that cannot refresh degrades to failed model
+  // calls, never to direct provider calls.
+  rpc Refresh(RefreshRequest) returns (RefreshResponse);
+}
+
+message RefreshRequest {
+  // "{cluster}/{namespace}/{name}" (§4.1 gateway.leases.release_ref).
+  string release_ref = 1;
+  // sha256:… pin; must match the CR-observed AgentRelease digest.
+  string release_digest = 2;
+  // Requested audiences; empty = the lease's configured audience set
+  // ("model" | "mcp" | "a2a", comma-list, §4.1).
+  repeated string audiences = 3;
+}
+
+message RefreshResponse {
+  string lease_id = 1;
+  // The lease-scoped token (written into wp-gw-lease-{name}, key "token";
+  // the Operator never reads it back — it only writes).
+  string token = 2;
+  google.protobuf.Timestamp expires_at = 3;
+  repeated string audiences = 4;
+}

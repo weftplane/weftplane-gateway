@@ -1,0 +1,18 @@
+{
+  "usage_schema_version": 1,
+  "time": "2026-11-21T10:00:00Z",
+  "request_id": "req-mismatch",
+  "class": "mcp",
+  "workspace_id": "01936d0e-8f2f-7cc0-9d55-4b6fc2a7e3a1",
+  "release": {
+    "cluster": "dev",
+    "namespace": "ai-agents",
+    "name": "sre-assistant",
+    "digest": "sha256:7f3a1b0c9d8e2f4a6b8c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a"
+  },
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "usage_source": "provider-reported"
+}

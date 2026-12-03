@@ -1,0 +1,11 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "weftplane-gateway.fullname" . }}
+  labels:
+    {{- include "weftplane-gateway.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "weftplane-gateway.selectorLabels" . | nindent 6 }}

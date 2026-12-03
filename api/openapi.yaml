@@ -1,0 +1,592 @@
+openapi: 3.1.0
+info:
+  title: Weftplane Gateway API
+  version: 0.1.0
+  description: |
+    Weftplane Gateway agent data path (C8; docs/design-gateway.md §5). The
+    agent-facing surface terminates on :8443 (TLS; clients authenticate with
+    lease-scoped tokens — §5.8, never mTLS). Every endpoint is deny-by-default
+    (§7.1): no active lease ⇒ `401 lease-invalid`; no current compiled policy
+    ⇒ `429 policy-unavailable` (fail closed).
+
+    Errors are RFC 9457 `application/problem+json` with `type` URIs under
+    `https://weftplane.io/problems/…` and extension members `requestId`,
+    `ruleIds`, `details`. Gateway-owned slugs (the emitted set): `lease-invalid`,
+    `bad-request`, `not-implemented`, `policy-unavailable`,
+    `budget-exceeded`, `budget-unavailable`, `cost-exceeded`,
+    `rate-limited`, `model-not-allowed`, `provider-unavailable`,
+    `mcp-not-allowed`, `tool-not-allowed`, `mcp-unavailable`,
+    `a2a-peer-not-allowed`, `a2a-loop-exceeded`, `a2a-unreachable`.
+
+    Every response carries `X-Request-Id`; W3C `traceparent` propagates
+    inbound to providers. `Idempotency-Key` is reserved for the
+    non-streaming completion endpoint (§5.1); dedup lands with the
+    durable store.
+
+    The internal :9443 ConnectRPC surface (lease refresh for the Operator,
+    runtime-policy pull from Gate, decision events to Core) is proto-owned:
+    see proto/weftplane/gateway/v1/ and the sibling component contracts.
+servers:
+  - url: https://localhost:8443
+    description: Local agent-facing surface.
+tags:
+  - name: authn
+    description: Credential exchange and lease introspection (§5.8).
+  - name: model
+    description: Model routing surface (§5.2) — provider-shaped passthrough + neutral infer.
+  - name: mcp
+    description: MCP proxy surface (§5.6).
+  - name: a2a
+    description: A2A endpoint (§5.7).
+  - name: ops
+    description: Ops probes (§9) — unauthenticated, ops listener.
+paths:
+  /healthz:
+    get:
+      tags: [ops]
+      summary: Liveness probe
+      operationId: getHealthz
+      responses:
+        "200":
+          description: Service is alive.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+  /readyz:
+    get:
+      tags: [ops]
+      summary: Readiness probe (policy-pull + DB + at least one adapter initialized)
+      operationId: getReadyz
+      responses:
+        "200":
+          description: Service is ready.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+        "503":
+          description: Not ready — the process is starting or a dependency is down.
+  /v1/token/exchange:
+    post:
+      tags: [authn]
+      summary: Credential exchange → lease-scoped token (§5.8.5)
+      description: |
+        Studio / CI / non-rendered callers present a Core-minted
+        service-principal credential or a bound Kubernetes service-account
+        token (audience `weftplane-gateway`, TokenReview in T1). The response
+        is a lease-scoped token bound to a lease created for that principal's
+        session (≤ 15 min, lease invariants).
+
+        Issuance is identity-class scoped (§5.5, OQ-studio-04): the studio
+        identity class (sa/studio) mints exactly the two studio lease
+        audiences — `wp:sbx:{runId}` (the per-run sandbox lease) and
+        `wp:studio:{workspace}` (the judge lease) — minted verbatim on the
+        token; every other principal mints exactly the surface enum
+        (model | mcp | a2a). TTL is minted server-side (≤ 15 min); client
+        claims are never trusted for lifetime. There is no refresh for
+        these leases — a longer-lived need re-exchanges.
+      operationId: postTokenExchange
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential]
+              properties:
+                credential:
+                  type: string
+                  description: Core service-principal credential or bound SA token.
+                audiences:
+                  type: array
+                  items:
+                    type: string
+                    description: |
+                      Surface audiences (model | mcp | a2a) for
+                      non-studio callers; or the studio lease audiences
+                      `wp:sbx:{runId}` / `wp:studio:{workspace}` — studio
+                      identity class only, minted verbatim. The two classes
+                      must not be mixed in one request.
+                origin:
+                  type: object
+                  description: |
+                    Optional studio origin attribution (§5.5): the judge
+                    lease draws from the run's per-call budget with
+                    `weftplane.sandbox.run_id` + grader attribution. Studio
+                    identity class only; absent = no attribution recorded.
+                  properties:
+                    runId:
+                      type: string
+                      description: The allocated sandbox runId.
+                    graderId:
+                      type: string
+                      description: The grader drawing the budget (judge lease).
+      responses:
+        "200":
+          description: Exchange succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeaseToken"
+        "401":
+          $ref: "#/components/responses/LeaseInvalid"
+        "403":
+          description: Audience not mintable by this principal class.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/budgets/register:
+    post:
+      tags: [authn]
+      summary: Register a run's per-run budget (§5.5, OQ-studio-04)
+      description: |
+        studio-api registers the run's applied caps at provision so the
+        judge lease draws from the same run's budget. The credential is
+        the authn — a bound studio-class SA token (TokenReview'd for the
+        gateway audience; the same WFP_STUDIO_SAS class as the exchange),
+        never a bearer lease token. The deployment budget ceiling
+        (WFP_BUDGET_CEILING_TOKENS / _COST_MICROS) is the single clamp
+        authority: the response carries the applied (post-clamp) caps,
+        and re-registering the applied caps replays idempotently (200).
+        A closed run refuses (409 budget-closed) — after teardown
+        nothing reopens a run's spend.
+      operationId: postBudgetRegister
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential, runId, tokenCap, costCapMicros]
+              properties:
+                credential:
+                  type: string
+                  description: Bound studio-class SA token (audience weftplane-gateway).
+                runId:
+                  type: string
+                  description: The allocated sandbox runId (studio run-audience grammar).
+                tokenCap:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  description: Proposed token cap; clamped to the deployment ceiling.
+                costCapMicros:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  description: Proposed cost cap in micros; clamped to the deployment ceiling.
+      responses:
+        "200":
+          description: Registered (or replayed) — the applied caps.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runId, tokenCap, costCapMicros]
+                properties:
+                  runId: { type: string }
+                  tokenCap: { type: integer, format: int64 }
+                  costCapMicros: { type: integer, format: int64 }
+        "400":
+          description: Malformed request (missing fields, negative caps, invalid runId) or an absent applied budget.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          $ref: "#/components/responses/LeaseInvalid"
+        "403":
+          description: Not the studio identity class (studio-class-required).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: The run's budget is closed (budget-closed).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/leases/self:
+    get:
+      tags: [authn]
+      summary: Lease introspection (audiences, expiry, budget snapshot)
+      operationId: getLeasesSelf
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: The caller's lease snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeaseSelf"
+        "401":
+          $ref: "#/components/responses/LeaseInvalid"
+  /v1/infer:
+    post:
+      tags: [model]
+      summary: Provider-neutral inference (§5.2) — Studio / eval harnesses
+      description: |
+        Shaped into the resolved primary provider's wire format by the
+        adapter; failover follows the resolved routing configuration
+        (§5.3). Streaming responses use the provider's
+        streaming wire format (failover only before first token).
+      operationId: postInfer
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InferRequest"
+      responses:
+        "200":
+          description: Completion (or stream) from the routed provider.
+        "429":
+          $ref: "#/components/responses/BudgetOrPolicyProblem"
+        "502":
+          $ref: "#/components/responses/ProviderUnavailable"
+  /v1/providers/anthropic/v1/messages:
+    post:
+      tags: [model]
+      summary: Anthropic-shaped passthrough (§5.2)
+      description: |
+        Provider wire format, version-pinned per release (umbrella R6); the
+        Gateway does not interpret model payloads beyond usage extraction and
+        redaction scanning. Provider keys are injected server-side from the
+        vault reader (D10) — never from the request, never present in the
+        agent pod.
+      operationId: postAnthropicPassthrough
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: "Provider response (streamed pass-through when `stream: true`)."
+        "429":
+          $ref: "#/components/responses/BudgetOrPolicyProblem"
+        "502":
+          $ref: "#/components/responses/ProviderUnavailable"
+  /v1/providers/openai/v1/chat/completions:
+    post:
+      tags: [model]
+      summary: OpenAI-shaped passthrough (§5.2)
+      description: As `/v1/providers/anthropic/v1/messages`, OpenAI wire format.
+      operationId: postOpenAIPassthrough
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: "Provider response (streamed pass-through when `stream: true`)."
+        "429":
+          $ref: "#/components/responses/BudgetOrPolicyProblem"
+        "502":
+          $ref: "#/components/responses/ProviderUnavailable"
+  /v1/providers/azure-openai/{deployment}/chat/completions:
+    post:
+      tags: [model]
+      summary: Azure OpenAI-shaped passthrough (§5.2)
+      description: |
+        As the OpenAI passthrough; the deployment is the caller-supplied
+        Azure deployment name, resolved against the release's compiled
+        policy allowlist. `api-version` query parameter passes through.
+      operationId: postAzureOpenAIPassthrough
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: deployment
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: api-version
+          in: query
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: "Provider response (streamed pass-through when `stream: true`)."
+        "429":
+          $ref: "#/components/responses/BudgetOrPolicyProblem"
+        "502":
+          $ref: "#/components/responses/ProviderUnavailable"
+  /v1/mcp/{workspace}/{name}/{digest}/{mcpPath}:
+    post:
+      tags: [mcp]
+      summary: MCP proxy — JSON-RPC over STREAMABLE_HTTP (§5.6)
+      description: |
+        The adapter renders kagent `RemoteMCPServer.url` pointing here
+        (`/v1/mcp/{workspace}/{name}/{full-sha256-digest}`). Per call:
+        lease + allowlist (default deny) ⇒ SSRF defenses + IP pinning
+        (§5.6) ⇒ dial upstream from `MCPArtifact` (CR informer) with
+        upstream credentials from the vault reader — never sent to the
+        agent. One `tool.call` attribution record per tool invocation (§5.5).
+      operationId: postMcpProxy
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: workspace
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: digest
+          in: path
+          required: true
+          schema: { type: string, pattern: "^sha256:[0-9a-f]{64}$" }
+        - name: mcpPath
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Upstream result (SSE pass-through where negotiated).
+        "403":
+          $ref: "#/components/responses/EgressDenied"
+        "401":
+          $ref: "#/components/responses/LeaseInvalid"
+    get:
+      tags: [mcp]
+      summary: MCP proxy — SSE stream (§5.6)
+      operationId: getMcpProxy
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: workspace
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: digest
+          in: path
+          required: true
+          schema: { type: string, pattern: "^sha256:[0-9a-f]{64}$" }
+        - name: mcpPath
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: SSE stream from the upstream server.
+        "403":
+          $ref: "#/components/responses/EgressDenied"
+  /v1/a2a:
+    post:
+      tags: [a2a]
+      summary: A2A endpoint (§5.7 loop guard)
+      description: |
+        Peer allowlist (default deny — `403 a2a-peer-not-allowed`),
+        lease-anchored origin validation (`401 lease-invalid`),
+        `a2a.maxHops` (default 2) beyond which the call is refused
+        `403 a2a-loop-exceeded`, and token spend attributed to
+        the originating agent's budget (`429 budget-exceeded` /
+        `429 budget-unavailable` pre-request). A2A protocol version is
+        pinned per release; the JSON-RPC envelope passes
+        through.
+      operationId: postA2A
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: Peer response.
+        "403":
+          $ref: "#/components/responses/EgressDenied"
+        "429":
+          $ref: "#/components/responses/BudgetOrPolicyProblem"
+  /.well-known/jwks.json:
+    get:
+      tags: [authn]
+      summary: JWKS for gateway-issued tokens (internal networks only, §5.8)
+      operationId: getJwks
+      responses:
+        "200":
+          description: JSON Web Key Set.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [kty, kid, crv, x, y]
+                      properties:
+                        kty: { type: string, const: EC }
+                        kid: { type: string }
+                        crv: { type: string, const: P-256 }
+                        x: { type: string }
+                        y: { type: string }
+                        # `use`/`alg` members per RFC 7517; rotation keeps a
+                        # 90-day dual-key overlap.
+                        use: { type: string, const: sig }
+                        alg: { type: string, const: ES256 }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Lease-scoped token (§5.8) — audience-bound, ≤ 15 min, ES256.
+  responses:
+    LeaseInvalid:
+      description: No active lease for the presented credential (fail closed).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    BudgetOrPolicyProblem:
+      description: |
+        Budget denial (`429 budget-exceeded` with scope/window/limit/
+        committed/reserved/resetAt details; cost breach is the 402-shaped
+        cost variant) or fail-closed unavailability (`429
+        budget-unavailable` / `429 policy-unavailable`).
+      headers:
+        Retry-After:
+          description: Present on budget denials — the window `resetAt`.
+          schema: { type: string }
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    EgressDenied:
+      description: Default-deny egress — non-allowlisted server (`mcp-not-allowed` / `tool-not-allowed`), SSRF range block or upstream failure (`mcp-unavailable`); the A2A refusals are `a2a-peer-not-allowed` / `a2a-loop-exceeded`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ProviderUnavailable:
+      description: |
+        Final failure after policy-constrained failover — `502`/`504
+        provider-unavailable`; the original provider error body is never
+        proxied raw (it may embed prompt fragments) — sanitized summary only.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem+json (§5.1) with Gateway extension members.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri
+          description: "https://weftplane.io/problems/{slug}"
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+          description: Sanitized summary — never raw provider error text (§5.2).
+        requestId:
+          type: string
+          description: X-Request-Id correlation (§5.1).
+        ruleIds:
+          type: array
+          items: { type: string }
+        details:
+          type: object
+          additionalProperties: true
+    LeaseToken:
+      type: object
+      required: [token, expiresAt, audiences]
+      properties:
+        token: { type: string }
+        expiresAt: { type: string, format: date-time }
+        audiences:
+          type: array
+          items: { type: string, enum: [model, mcp, a2a] }
+    LeaseSelf:
+      type: object
+      required: [leaseId, audiences, expiresAt]
+      properties:
+        leaseId: { type: string, format: uuid }
+        audiences:
+          type: array
+          items: { type: string, enum: [model, mcp, a2a] }
+        expiresAt: { type: string, format: date-time }
+        budget:
+          type: object
+          description: Snapshot per §5.4 — scopes with committed/reserved/limit.
+          additionalProperties: true
+    InferRequest:
+      type: object
+      required: [model, messages]
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+          description: Model name; must satisfy the release's compiled modelAllowlist.
+        system:
+          type: string
+          description: System prompt, translated to the provider's convention.
+        messages:
+          type: array
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role: { type: string, enum: [system, user, assistant, tool] }
+              content: { type: string }
+        tools:
+          type: array
+          description: Tool declarations carried to the provider's native shape.
+          items:
+            type: object
+            required: [name, inputSchema]
+            properties:
+              name: { type: string }
+              description: { type: string }
+              inputSchema:
+                type: object
+                additionalProperties: true
+                description: JSON Schema for the tool's input, carried verbatim.
+        maxTokens:
+          type: integer
+          description: Upper bound on output tokens; feeds the §5.4 estimate.
+        temperature:
+          type: number
+        topP:
+          type: number
+        stop:
+          type: array
+          items: { type: string }
+        stream:
+          type: boolean
+          default: false
+        metadata:
+          type: object
+          additionalProperties: true
+          description: |
+            Accepted for contract conformance (idempotency, labels); v0.x
+            does not interpret or forward it — `Idempotency-Key` dedup
+            lands with the durable store. Bodies are data — the
+            redaction hook applies to any recorded fragment (§7.4);
+            bodies are not recorded by default.

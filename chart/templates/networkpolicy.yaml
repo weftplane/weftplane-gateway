@@ -1,0 +1,124 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /* §7.7: default-deny both directions, explicit allows only. Egress to
+      the platform dependencies (gate/core/lens/postgres) is opened toward
+      the namespaces in networkPolicy.gateCoreEgressNamespaces (default
+      weftplane-system) when the corresponding URL/host value is set
+      (NetworkPolicy cannot express DNS names; the namespace is the
+      boundary the design names). Provider egress per §7.7 is 443 from
+      .Values.providerEgress; DNS always. Ingress: agent namespaces
+      (labeled) → :8443; weftplane-system (operator lease refresher, §5.8)
+      → :9443 — the only inbound :9443 dial. */}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weftplane-gateway.fullname" . }}
+  labels:
+    {{- include "weftplane-gateway.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weftplane-gateway.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Agent pods (T1: wp-* namespaces labeled weftplane.io/agent-namespace)
+    # → :8443 token-auth listener. T2 ingress → 8443 rides the ingress
+    # controller's own policy allowances (TCP/TLS passthrough, §3.2).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              weftplane.io/agent-namespace: "true"
+      ports:
+        - port: {{ .Values.agentPort }}
+          protocol: TCP
+    {{- range .Values.networkPolicy.studioIngressNamespaces }}
+    # Studio (H-2(b)): the studio presents its projected service-account
+    # token at the token-auth listener; its namespace rides the explicit
+    # allowlist, not the agent-namespace label.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+      ports:
+        - port: {{ $.Values.agentPort }}
+          protocol: TCP
+    {{- end }}
+    # Operator lease refresher (§5.8) → :9443 — the only inbound :9443 dial;
+    # policy pull and events are Gateway→Gate/Core egress.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: weftplane-system
+      ports:
+        - port: {{ .Values.internalPort }}
+          protocol: TCP
+  egress:
+    {{- with .Values.networkPolicy.dnsPorts }}
+    - to: []
+      ports:
+        {{- range . }}
+        - port: {{ . }}
+          protocol: UDP
+        - port: {{ . }}
+          protocol: TCP
+        {{- end }}
+    {{- end }}
+    {{- if and (or .Values.gate.url .Values.core.url) .Values.networkPolicy.gateCoreEgressNamespaces }}
+    - to:
+        {{- range .Values.networkPolicy.gateCoreEgressNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      ports:
+        - port: 9443
+          protocol: TCP
+    {{- end }}
+    {{- if .Values.lens.ingestURL }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.lens.ingestNamespace | default "weftplane-system" | quote }}
+      ports:
+        - port: {{ .Values.lens.ingestPort | default 443 }}
+          protocol: TCP
+    {{- end }}
+    {{- if .Values.postgres.host }}
+    {{- if .Values.postgres.networkNamespace }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.postgres.networkNamespace | quote }}
+      ports:
+        - port: {{ .Values.postgres.port }}
+          protocol: TCP
+    {{- else }}
+    # Ports-only default: the host is often a DNS name (unnameable in
+    # NetworkPolicy), so this is an explicit any-destination allow on
+    # the DB port — set postgres.networkNamespace to name the namespace.
+    - to: []
+      ports:
+        - port: {{ .Values.postgres.port }}
+          protocol: TCP
+    {{- end }}
+    {{- end }}
+    {{- if and .Values.leaseKeys.secretName .Values.networkPolicy.apiServerCIDR }}
+    # kube-apiserver: the AgentRelease watcher (list/watch) and the
+    # TokenReview calls ride 443 to the control plane (§5.8).
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.apiServerCIDR | quote }}
+      ports:
+        - port: 443
+          protocol: TCP
+    {{- end }}
+    {{- with .Values.providerEgress }}
+    # Provider APIs are DNS destinations — unnameable in NetworkPolicy —
+    # so this is an explicit any-destination :443 allow; the actual
+    # restriction is upstream (air-gap mirror / egress proxy), and a
+    # cluster-level policy narrows it further where deployed.
+    - to: []
+      ports:
+        - port: 443
+          protocol: TCP
+    {{- end }}
+{{- end }}

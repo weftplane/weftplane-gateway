@@ -1,0 +1,39 @@
+{{- if .Values.serviceAccount.create }}
+{{- /* TokenReview (authentication.k8s.io) is cluster-scoped, so the grant
+      is a ClusterRole + binding, not a namespaced Role — the
+      /v1/token/exchange SA path uses it; without it TokenReview 403s
+      in-cluster. Least privilege: create only (the status rides the
+      create response; "get" would be a latent cross-principal token
+      read-back via spec.token) — and no other rules, ever. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-gateway.fullname" . }}
+  labels:
+    {{- include "weftplane-gateway.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  {{- /* The AgentRelease digest watcher (§5.8): list/watch across
+        namespaces feeds the CR-observed pin; without it the informer
+        403s, the cache never syncs, and every refresh denies. */}}
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentreleases"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-gateway.fullname" . }}
+  labels:
+    {{- include "weftplane-gateway.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-gateway.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-gateway.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

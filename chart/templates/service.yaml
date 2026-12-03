@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "weftplane-gateway.fullname" . }}
+  labels:
+    {{- include "weftplane-gateway.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: agent
+      port: {{ .Values.service.agentPort }}
+      targetPort: agent
+      protocol: TCP
+    - name: internal
+      port: {{ .Values.service.internalPort }}
+      targetPort: internal
+      protocol: TCP
+    - name: ops
+      port: {{ .Values.service.opsPort }}
+      targetPort: ops
+      protocol: TCP
+  selector:
+    {{- include "weftplane-gateway.selectorLabels" . | nindent 4 }}

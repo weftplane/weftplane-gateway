@@ -1,0 +1,22 @@
+{
+  "usage_schema_version": 1,
+  "time": "2026-11-21T10:02:00Z",
+  "request_id": "req-3",
+  "class": "a2a",
+  "workspace_id": "01936d0e-8f2f-7cc0-9d55-4b6fc2a7e3a1",
+  "release": {
+    "cluster": "dev",
+    "namespace": "ai-agents",
+    "name": "sre-assistant",
+    "digest": "sha256:7f3a1b0c9d8e2f4a6b8c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a"
+  },
+  "provider": "a2a",
+  "model": "peer-agent",
+  "tokens_in": 33,
+  "tokens_out": 7,
+  "usage_source": "estimated",
+  "enforcement": {
+    "mode": "direct",
+    "budget_scopes": []
+  }
+}
