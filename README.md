@@ -9,7 +9,7 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 
 ## Status
 
-**v1.0.0** — implemented per [docs/design-gateway.md](docs/design-gateway.md):
+**v1.0.1** — implemented per [docs/design-gateway.md](docs/design-gateway.md):
 
 - **Provider abstraction + adapters** (`internal/adapter`) — Anthropic,
   OpenAI, Azure OpenAI behind one `ProviderAdapter` interface

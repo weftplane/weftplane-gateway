@@ -1,22 +1,14 @@
 # Weftplane Gateway — Design
 
-| Field | Value |
-|---|---|
-| Document | `design-gateway.md` |
-| Status | Current — v1.0.0 |
-| Scope | Model routing (provider adapters, failover), MCP gateway/proxy, A2A endpoint, token budget caps + metering, agent-facing authn, runtime egress enforcement |
-| Contract surface | Model routing API, MCP gateway contract, A2A endpoint (producer: weftplane-gateway; consumers: agents at runtime, Studio) — per `design-platform.md` §9 |
-| Parent | `design-platform.md` |
-| Siblings | `design-core.md`, `design-registry.md`, `design-operator.md`, `design-gate.md`, `design-fleet.md`, `design-lens.md`, `design-console.md`, `design-cli.md` |
-| Design decisions | §12 |
+> Design record for weftplane-gateway. Platform-wide context: [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md). Sibling records: [design-core.md](https://github.com/weftplane/weftplane-core/blob/main/docs/design-core.md), [design-registry.md](https://github.com/weftplane/weftplane-registry/blob/main/docs/design-registry.md), [design-operator.md](https://github.com/weftplane/weftplane-operator/blob/main/docs/design-operator.md), [design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md), [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md), [design-lens.md](https://github.com/weftplane/weftplane-lens/blob/main/docs/design.md), [design-cli.md](https://github.com/weftplane/weftplane-cli/blob/main/docs/design-cli.md).
 
 ---
 
 ## 1. Purpose
 
-Weftplane Gateway (`weftplane-gateway`) is the platform's **agent data path** (`design-platform.md` §6.2.3): every model call, MCP tool call, and A2A exchange that a rendered agent makes transits the Gateway unless a release explicitly opts out. It owns:
+Weftplane Gateway (`weftplane-gateway`) is the platform's **agent data path** ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §6.2.3): every model call, MCP tool call, and A2A exchange that a rendered agent makes transits the Gateway unless a release explicitly opts out. It owns:
 
-1. **The agent-facing data-path API**: model routing, the MCP gateway contract, and the A2A endpoint (consumers: agents at runtime, Studio; see `design-platform.md` §9).
+1. **The agent-facing data-path API**: model routing, the MCP gateway contract, and the A2A endpoint (consumers: agents at runtime, Studio; see [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §9).
 2. **Model routing**: provider adapters (Anthropic, OpenAI, Azure OpenAI at v1.0.0), policy-constrained failover, per-release routing rules.
 3. **Token budget caps and metering**: pre-request enforcement and post-response reconciliation of per-run/per-window budgets, and the versioned attribution payload that Lens ingests (token spend attributed per release within 5% of provider-reported usage).
 4. **Runtime egress enforcement**: the named enforcing component for all Gateway-proxied traffic classes — default-deny MCP/A2A egress, private/link-local/metadata-range blocking, DNS-rebinding rejection, per-connection IP pinning. §7.3 fixes the full enforcement matrix per rendered agent path, coordinated with `design-operator.md`.
@@ -96,7 +88,7 @@ Normative platform requirements adopted throughout: the common API conventions, 
 
 ### 3.2 Placement in the platform (T0–T3)
 
-The Gateway is a **management-plane component**: a single stateless Deployment `weftplane-gateway` in `weftplane-system` (replicas 2–N), per `design-platform.md` §7. All agent connectivity is *outbound* from workload clusters to the Gateway (the platform trust-boundary rule) — the Gateway never dials into workload clusters. Consequences:
+The Gateway is a **management-plane component**: a single stateless Deployment `weftplane-gateway` in `weftplane-system` (replicas 2–N), per [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §7. All agent connectivity is *outbound* from workload clusters to the Gateway (the platform trust-boundary rule) — the Gateway never dials into workload clusters. Consequences:
 
 - **T0/T1 (co-located agents):** agent pods reach the Gateway in-cluster (`gateway.weftplane-system.svc`). The §7.3 NetworkPolicy on agent namespaces allows exactly: DNS, the Gateway Service, and in-cluster MCP allowlist destinations.
 - **T2/T3 (workload clusters):** agent pods reach the Gateway through its agent-facing listener (`:8443`) published via the management-cluster ingress (TCP/TLS passthrough). In-cluster MCP servers deployed by the Operator in workload clusters are **not** reachable from the management cluster, so in-cluster MCP traffic is agent→server *within* the workload cluster and is enforced by the rendered `EgressPolicy`/NetworkPolicy — this is why §7.3's enforcement matrix splits proxied vs in-cluster classes.
@@ -104,7 +96,7 @@ The Gateway is a **management-plane component**: a single stateless Deployment `
 
 ### 3.3 Request paths
 
-Mapping to `design-platform.md` §6.2: the Gateway owns the **data path (§6.2.3)** only — `agent pod → Gateway → external providers/servers`. Two model paths exist:
+Mapping to [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §6.2: the Gateway owns the **data path (§6.2.3)** only — `agent pod → Gateway → external providers/servers`. Two model paths exist:
 
 1. **Proxied path (default).** The adapter renders the runtime `ModelConfig.baseUrl` pointing at the Gateway; the runtime presents its lease token (§5.8). The Gateway meters (§5.5), enforces budgets (§5.4), and failovers (§5.2). Provider keys never reach the runtime.
 2. **Direct path (explicit opt-out).** `routing: direct` on the resolved model profile: the runtime receives the provider key via `secretKeyRef` (kubelet-side resolution, `design-operator.md` §5.3) and dials the provider itself. Attribution then relies on agent-emitted OTel; **pre-request budget enforcement does not apply** on this path — admission-time budget policy (the `wp.declaredBudgetWithin` check, `design-gate.md` §5.3) and release policy are the only guards. Gate packs may deny `direct` routing (e.g., where runtime budget caps are mandatory); GitOps-delivered releases default to `direct` until the lease Secret is delivered through that channel (§5.8; open question in §11).
@@ -703,7 +695,7 @@ In agent namespaces (rendered by the adapter, both paths): agent pods → DNS + 
 
 | Decision | Rationale | Alternatives |
 |---|---|---|
-| **Gateway-proxied model routing is the default for all rendered agents**; `routing: direct` is an explicit per-release opt-out (Gate-pack-deniable; GitOps fallback default). | Makes budget pre-request enforcement, metering (5% attribution), default-deny egress, and provider-key custody hold by construction; `design-platform.md` §6.2.3 names the Gateway as the data path | Direct-by-default (rejected: no budget enforcement, keys on agent path, metering gap) |
+| **Gateway-proxied model routing is the default for all rendered agents**; `routing: direct` is an explicit per-release opt-out (Gate-pack-deniable; GitOps fallback default). | Makes budget pre-request enforcement, metering (5% attribution), default-deny egress, and provider-key custody hold by construction; [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §6.2.3 names the Gateway as the data path | Direct-by-default (rejected: no budget enforcement, keys on agent path, metering gap) |
 | **Egress enforcement per traffic class with exactly one named enforcer**: the Gateway for proxied classes; kagent `EgressPolicy` for in-cluster MCP (kagent path); Operator-rendered NetworkPolicy for in-cluster MCP (custom path). | T2 topology forces in-cluster MCP to stay in-cluster (the Gateway can't reach workload Services); each class gets exactly one decider from one source of truth (compiled policy) | All-egress-via-Gateway (rejected: T2 hairpin + SLO + unreachable Services); kagent-EgressPolicy-for-everything (rejected: no model-traffic enforcement, keys would reach runtimes) |
 | **Lease-based agent authn**: per-release lease + ≤ 15-min ES256 scoped tokens, delivered via the Operator-refreshed `wp-gw-lease-{name}` Secret mounted as a volume / `apiKeySecret`. | Satisfies the token invariants with cited machinery (kubelet Secret volume propagation); revocation is lease-removal; no secrets in env or CRs | Token-refresher sidecars (rejected: no cited pod-spec hook on kagent workers); raw provider keys as API keys (rejected: custody rule) |
 | **Meter == bill**: every provider-billed attempt is metered and budget-charged, from provider-reported usage; local estimates only as flagged fallback. | The attribution-accuracy requirement compares against provider-reported usage; retries and streaming partials must not be free | Bill-final-attempt-only (rejected: diverges from provider invoice) |

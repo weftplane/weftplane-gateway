@@ -1,6 +1,23 @@
-# weftplane-gateway — v1.0.0
+# weftplane-gateway — Changelog
 
 Inference and agent-traffic gateway: policy routing, metering, leases.
+
+## v1.0.1 (2026-12-05)
+
+Re-cut from the consolidated post-GA main; republishes the component's
+image and chart from current source.
+
+- The chart's NetworkPolicy is values-driven: policy shape is
+  configured through the `networkPolicy:` block in values.yaml instead
+  of being fixed in the template.
+- Lens ingest sink URLs are validated at startup: they must be
+  `http://` or `https://` and must not carry embedded credentials
+  (auth is header-only).
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-gateway --version
+1.0.1` (image tag `v1.0.1`).
+
+## v1.0.0
 
 ## Added
 
