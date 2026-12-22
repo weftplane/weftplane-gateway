@@ -4,10 +4,13 @@
       the namespaces in networkPolicy.gateCoreEgressNamespaces (default
       weftplane-system) when the corresponding URL/host value is set
       (NetworkPolicy cannot express DNS names; the namespace is the
-      boundary the design names). Provider egress per §7.7 is 443 from
-      .Values.providerEgress; DNS always. Ingress: agent namespaces
-      (labeled) → :8443; weftplane-system (operator lease refresher, §5.8)
-      → :9443 — the only inbound :9443 dial. */}}
+      boundary the design names). Gate policy pull is the only wired
+      Gate/Core dial today (core.url is reserved). Provider egress per
+      §7.7 renders a single any-destination :443 allow rule when
+      .Values.providerEgress is non-empty (the listed hosts are not
+      parsed); DNS always. Ingress: agent namespaces (labeled) → :8443;
+      weftplane-system (operator lease refresher, §5.8) → :9443 — the
+      only inbound :9443 dial. */}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -42,8 +45,9 @@ spec:
         - port: {{ $.Values.agentPort }}
           protocol: TCP
     {{- end }}
-    # Operator lease refresher (§5.8) → :9443 — the only inbound :9443 dial;
-    # policy pull and events are Gateway→Gate/Core egress.
+    # Operator lease refresher (§5.8) → :9443 — the only inbound :9443 dial.
+    # The Gate policy pull is the only Gateway→Gate/Core egress dial today
+    # (core.url is reserved; no decision-event push).
     - from:
         - namespaceSelector:
             matchLabels:
@@ -112,10 +116,10 @@ spec:
           protocol: TCP
     {{- end }}
     {{- with .Values.providerEgress }}
-    # Provider APIs are DNS destinations — unnameable in NetworkPolicy —
-    # so this is an explicit any-destination :443 allow; the actual
-    # restriction is upstream (air-gap mirror / egress proxy), and a
-    # cluster-level policy narrows it further where deployed.
+    # providerEgress is not a per-host allowlist: the listed hosts are not
+    # parsed. Any non-empty value renders an any-destination :443 allow;
+    # empty disables the rule. Use an egress proxy/cluster policy to
+    # narrow provider access.
     - to: []
       ports:
         - port: 443

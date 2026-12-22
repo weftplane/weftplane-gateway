@@ -88,7 +88,7 @@ gate:
   caSecret: ""
   caKey: ca.crt
 core:
-  url: "" # decision events — Gateway→Core push
+  url: "" # reserved; rendered as WFP_CORE_URL when set, but the gateway does not read it or push decision events
 lens:
   # Full ingest endpoint INCLUDING the path — e.g.
   # http://lens-ingest.lens.svc:4318/v1/ingest/usage (bare JSON array,
@@ -118,15 +118,15 @@ postgres:
   # which NetworkPolicy cannot express).
   networkNamespace: ""
 
-# Runtime feature flags (§9) — the platform FeatureFlag ConfigMap
-# overrides these chart-level defaults.
+# Runtime feature flags (§9) — reserved only, not wired by this chart:
+# no template renders them and no gateway code reads them.
 features:
   mcpProxy: true
   a2a: true
   directPath: true # Gate-pack-deniable (§11)
 
-# Rate-limit defaults (§7.5) — per-replica, chart-exposed (no code-path
-# constants). Per-minute buckets.
+# Rate-limit defaults (§7.5) — reserved only, not wired by this chart:
+# no template or env var consumes them.
 rateLimits:
   modelPerWorkspace: 600
   modelPerRelease: 120
@@ -138,15 +138,14 @@ rateLimits:
   a2aPerWorkspace: 120
   exchangePerCaller: 30
 
-# Body capture default (off; §7.4). Workspace opt-in rides the
-# compiled policy (wfpolicy/v1 telemetry.bodyCapture) — this value only
-# sets the deny-side default for leases with no policy.
+# Body capture default (off; §7.4). Reserved only, not wired by this
+# chart: changing it has no effect.
 bodyCaptureDefault: false
 
-# Egress allowlist for provider APIs (§7.7 per-adapter egress; air-gapped
-# installs may mirror these endpoints). Entries are "host:443" or
-# CIDR-annotated service names; default opens the three compiled-in
-# providers.
+# Provider API egress (§7.7). The default opens api.anthropic.com:443 and
+# api.openai.com:443. Any non-empty value renders a single any-destination
+# :443 allow rule (the listed hosts are not parsed); empty disables the
+# rule. Use an egress proxy/cluster policy to narrow provider access.
 providerEgress:
   - api.anthropic.com:443
   - api.openai.com:443
@@ -175,12 +174,14 @@ networkPolicy:
   # allowlist entry. The studio is not an agent namespace and must not
   # wear the agent-namespace label.
   studioIngressNamespaces: []
-  # Namespaces hosting the Gate and Core services the gateway pulls
-  # policy from and dials at :9443 (§5.8, §7.7). The chart cannot know
-  # where the platform control plane is installed: deployments that
-  # co-locate it with the gateway (single-namespace dev, weftplane)
-  # add that namespace here. NetworkPolicy cannot express DNS names,
-  # so the namespace is the boundary the design names.
+  # Namespaces hosting the Gate and Core services the gateway dials at
+  # :9443 (§5.8, §7.7). The egress rule renders when gate.url or core.url
+  # is set. Gate policy pull is the only wired dial today (core.url is
+  # reserved). The chart cannot know where the platform control plane is
+  # installed: deployments that co-locate it with the gateway
+  # (single-namespace dev, weftplane) add that namespace here.
+  # NetworkPolicy cannot express DNS names, so the namespace is the
+  # boundary the design names.
   gateCoreEgressNamespaces:
     - weftplane-system
   # Control-plane CIDR for the AgentRelease watcher + TokenReview calls
