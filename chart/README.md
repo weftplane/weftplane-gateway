@@ -42,21 +42,21 @@ the OCI path above for release installs.
 | `keysNamespace` | `weftplane-keys` | Namespace the vault reader resolves labeled provider-key Secrets from (§7.2) |
 | `gate.url` | `""` | Gate internal URL for `wfpolicy/v1` pulls (§5.9); unset = fail-closed policy. Setting it render-requires `gate.clientCertSecret` and `gate.caSecret` (the gate's 9443 is mTLS-only) |
 | `gate.clientCertSecret` / `gate.caSecret` / `gate.caKey` | `""` / `""` / `ca.crt` | mTLS client leaf (CN-only `sa/gateway`) for the pull + the CA verifying the Gate serving cert; the first two become required at render when `gate.url` is set |
-| `core.url` | `""` | Core internal URL for `io.weftplane.gateway.decision` pushes |
+| `core.url` | `""` | Reserved; injected as `WFP_CORE_URL` when set, but gateway 1.0.1 does not read it or push `io.weftplane.gateway.decision` events. Leave empty |
 | `lens.ingestURL` | `""` | Lens ingest API for `usage.v1` batches (§5.5) |
 | `lens.ingestTokenSecret` | `""` | Secret read at key `token` as the per-cluster ingest Authorization bearer |
 | `lens.ingestNamespace` / `lens.ingestPort` | `""` / `0` | NetworkPolicy egress target for the lens-ingest service; templates default to `weftplane-system` / `443` (dev placements override, e.g. plaintext `4318`) |
 | `postgres.*` | `""` | Postgres `gateway` schema via the Gateway's own DB role (§4.1); unset = in-memory only (reservations do not survive replica restarts) |
 | `postgres.networkNamespace` | `""` | When set, scopes the NetworkPolicy DB-egress allow to that namespace; unset renders an explicit any-destination allow on the DB port (the host is usually a DNS name, which NetworkPolicy cannot express) |
 | `serviceAccount.create` / `name` | `true` / `""` | Render the ServiceAccount (RBAC deny-by-default: TokenReview create + agentreleases get/list/watch only); optional name override |
-| `features.*` | `true` | `gateway.mcpProxy` / `gateway.a2a` / `gateway.directPath` feature flags (§9) |
-| `rateLimits.*` | §7.5 defaults | Per-replica rate-limit buckets (no code-path constants): `modelPerWorkspace` 600, `modelPerRelease` 120, `modelTokensPerMinute` 400000, `concurrentPerRelease` 10, `concurrentPerWorkspace` 200, `mcpPerWorkspace` 300, `mcpPerRelease` 60, `a2aPerWorkspace` 120, `exchangePerCaller` 30 |
-| `bodyCaptureDefault` | `false` | Deny-side body-capture default (§7.4); workspace opt-in rides compiled policy |
-| `providerEgress` | `[api.anthropic.com:443, api.openai.com:443]` | Provider API egress allowlist (air-gapped installs may mirror these endpoints) |
+| `features.*` | `true` | `gateway.mcpProxy` / `gateway.a2a` / `gateway.directPath` feature flags (§9). **Not wired by chart 1.0.1** — present in `values.yaml` only; no template renders them and changing them has no effect |
+| `rateLimits.*` | §7.5 defaults | Per-replica rate-limit defaults (§7.5). **Not wired by chart 1.0.1** — present in `values.yaml` only; no template or env var consumes them |
+| `bodyCaptureDefault` | `false` | Deny-side body-capture default (§7.4). **Not wired by chart 1.0.1** — present in `values.yaml` only; changing it has no effect |
+| `providerEgress` | `[api.anthropic.com:443, api.openai.com:443]` | Provider API egress values. **Not a per-host allowlist:** any non-empty value renders a single any-destination `:443` allow rule (the listed hosts are not parsed); empty disables the rule. Use an egress proxy/cluster policy to narrow provider access |
 | `networkPolicy.enabled` | `true` | Default-deny NetworkPolicy with the §7.7 allows; set `false` when a cluster-wide default-deny policy already governs the namespace |
 | `networkPolicy.dnsPorts` | `[53, 853]` | DNS egress ports |
 | `networkPolicy.studioIngressNamespaces` | `[]` | Namespaces allowed to reach the agent port with a projected token (H-2(b)); the studio is not an agent namespace and must not wear the agent-namespace label |
-| `networkPolicy.gateCoreEgressNamespaces` | `[weftplane-system]` | Namespaces hosting the Gate/Core services the gateway dials at `:9443`; NetworkPolicy cannot express DNS names, so the namespace is the boundary |
+| `networkPolicy.gateCoreEgressNamespaces` | `[weftplane-system]` | Namespaces hosting the Gate/Core services the gateway dials at `:9443`; the egress rule renders when `gate.url` or `core.url` is set. Gate policy pull is the only wired dial today (`core.url` is reserved), and NetworkPolicy cannot express DNS names, so the namespace is the boundary |
 | `networkPolicy.apiServerCIDR` | `""` | Control-plane CIDR for the AgentRelease watcher + TokenReview calls; rendered only when `leaseKeys.secretName` is set. The ipBlock rule hardcodes port 443 — see below |
 | `resources` | design-gateway.md §9 baseline | Pod resources |
 | `probes.livenessPath` / `readinessPath` | `/healthz` / `/readyz` | Probe paths |
