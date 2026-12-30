@@ -23,6 +23,10 @@ import (
 // (provider-unavailable), never falls back to a request-supplied key.
 var ErrUnavailable = errors.New("vault: credential unavailable")
 
+// ErrAbsent marks a credential that is not configured. It still wraps
+// ErrUnavailable for callers that fail closed on every resolution error.
+var ErrAbsent = fmt.Errorf("%w: absent", ErrUnavailable)
+
 // KeySource resolves one provider key per request (§5.2: never from
 // request input, never cached beyond an in-memory TTL of 5 minutes).
 type KeySource interface {
@@ -43,7 +47,7 @@ func envName(provider string) string {
 func (EnvReader) Key(_ context.Context, _, provider string) (string, error) {
 	v := os.Getenv(envName(provider))
 	if v == "" {
-		return "", fmt.Errorf("%w: %s", ErrUnavailable, envName(provider))
+		return "", fmt.Errorf("%w: %s", ErrAbsent, envName(provider))
 	}
 	return v, nil
 }

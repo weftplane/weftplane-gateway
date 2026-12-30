@@ -1,6 +1,18 @@
 # Values per docs/design-gateway.md §9 (resources 500m/512Mi requests,
-# 2 CPU/1 Gi limits; replicas 2 with PDB minAvailable 1).
+# 2 CPU/1 Gi limits; replicas 2 with PDB minAvailable 1; HPA §9).
 replicaCount: 2
+
+# HorizontalPodAutoscaler (§9). When enabled, the Deployment's
+# replicaCount is the initial replica count and the HPA scales the
+# Deployment between minReplicas and maxReplicas on CPU utilization.
+# extraMetrics is appended verbatim to the HPA metrics list for custom
+# Pods/External metrics (e.g. an in-flight-streams adapter metric).
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  extraMetrics: []
 
 image:
   repository: ghcr.io/weftplane/weftplane-gateway
@@ -67,11 +79,13 @@ clusterName: ""
 # Default: the operator's agentrelease-controller only.
 internalAllowedSAs: ""
 
-# Provider key custody (§7.2): keys live in the management cluster in
+# Provider key custody (§7.2): the production target places keys in
 # namespace `weftplane-keys` (one Secret per (workspace, provider) —
 # wp-{workspace}-{provider}, labeled weftplane.io/gateway-credential+
-# workspace-id) or via ESO. The chart only names the namespace the vault
-# reader watches; it never renders key material.
+# workspace-id) or via ESO. The chart renders keysNamespace as
+# WFP_KEYS_NAMESPACE for that future reader and never renders key
+# material; the current binary resolves keys from WFP_PROVIDER_KEY_* env
+# vars and does not yet read Secrets (the chart grants no Secret RBAC).
 keysNamespace: weftplane-keys
 
 # Upstream platform endpoints (§7.7 egress). Empty = the corresponding
@@ -104,9 +118,10 @@ lens:
   ingestNamespace: "" # defaults to weftplane-system
   ingestPort: 0 # defaults to 443
 
-# Data layer: Postgres `gateway` schema via the Gateway's own DB role.
+# Data layer: Postgres `gateway` schema via the Gateway's own DB role
+# (usage outbox, idempotency keys, leases, durable budget counters).
 # Unset: in-memory budget/metering state only (reservations do not
-# survive replica restarts).
+# survive replica restarts and lease keys cannot be enabled).
 postgres:
   host: ""
   port: 5432
@@ -118,15 +133,38 @@ postgres:
   # which NetworkPolicy cannot express).
   networkNamespace: ""
 
-# Runtime feature flags (§9) — reserved only, not wired by this chart:
-# no template renders them and no gateway code reads them.
+# Runtime feature flags (§9). mcpProxy and a2a render to
+# WFP_FEATURE_MCP_PROXY / WFP_FEATURE_A2A and gate the /v1/mcp and
+# /v1/a2a proxies (false = the route answers 501). directPath renders to
+# WFP_FEATURE_DIRECT_PATH and is read/logged only: the gateway never
+# proxies routing.mode=direct documents (Gate/Operator own direct-path
+# rendering and Gate-pack can deny it, §11).
 features:
   mcpProxy: true
   a2a: true
   directPath: true # Gate-pack-deniable (§11)
 
-# Rate-limit defaults (§7.5) — reserved only, not wired by this chart:
-# no template or env var consumes them.
+# A2A peer endpoint registry (WFP_A2A_PEERS): maps an allowlisted peer
+# identity (workspace, release, digest — as compiled into the origin's
+# policy a2a.peers) to its gateway ingress URL. The URL targets the peer
+# Gateway's /v1/a2a endpoint; an empty or "/" path is normalized to
+# /v1/a2a. Unlisted peers fail closed with 403 a2a-peer-not-allowed.
+# Non-in-cluster URLs are https-only; in-cluster (inCluster: true) may be
+# plain http and uses the cluster network (add the peer namespace to
+# networkPolicy.a2aPeerEgressNamespaces).
+a2aPeers: []
+#  - workspace: ws2
+#    release: rel2
+#    digest: sha256:...
+#    url: https://peer.example/v1/a2a
+#    inCluster: false
+
+# Rate-limit defaults (§7.5). Wired today: concurrentPerRelease and
+# concurrentPerWorkspace (WFP_CONCURRENT_PER_*) enforce the per-release /
+# per-workspace in-flight caps, and exchangePerCaller
+# (WFP_EXCHANGE_RATE_PER_MIN) caps /v1/token/exchange per caller per
+# minute. The remaining per-request/token buckets below are reserved:
+# no code reads them yet.
 rateLimits:
   modelPerWorkspace: 600
   modelPerRelease: 120
@@ -138,8 +176,9 @@ rateLimits:
   a2aPerWorkspace: 120
   exchangePerCaller: 30
 
-# Body capture default (off; §7.4). Reserved only, not wired by this
-# chart: changing it has no effect.
+# Body capture default (off; §7.4). Reserved: usage.v1 records never
+# carry bodies and no body-capture path exists — changing this has no
+# effect.
 bodyCaptureDefault: false
 
 # Provider API egress (§7.7). The default opens api.anthropic.com:443 and
@@ -184,8 +223,27 @@ networkPolicy:
   # boundary the design names.
   gateCoreEgressNamespaces:
     - weftplane-system
+  # Namespaces hosting in-cluster A2A peers when a2aPeers is non-empty:
+  # egress to those namespaces on agentPort is allowed. External https
+  # peers ride the providerEgress :443 allowance.
+  a2aPeerEgressNamespaces: []
   # Control-plane CIDR for the AgentRelease watcher + TokenReview calls
-  # (443) when lease keys are wired. NetworkPolicy cannot express the
-  # kubernetes.default DNS name on all CNIs; set the apiserver service
-  # CIDR explicitly.
+  # (443, pre-DNAT Service VIP) when lease keys are wired. NetworkPolicy
+  # cannot express the kubernetes.default DNS name on all CNIs; set the
+  # apiserver service CIDR explicitly.
   apiServerCIDR: ""
+  # Post-DNAT CNIs (Calico/Canal/RKE2) enforce NetworkPolicy after
+  # kube-proxy DNATs the kubernetes.default :443 Service VIP to the
+  # apiserver pod/node port (commonly 6443), so the 443 rule never matches.
+  # When lease keys are wired, allow TCP to these apiserver pod ports
+  # (integers 1..65535) for the AgentRelease watcher and TokenReview path.
+  # Non-empty requires networkPolicy.apiserverPodCIDRs; [] omits the rule
+  # (CNIs preserving 443). Falsey scalars (0, false, "") fail the render.
+  apiserverPodPorts: [6443]
+  # Destination CIDR(s) for the post-DNAT apiserver allow above, rendered as
+  # one ipBlock per CIDR under the same leaseKeys.secretName gate. Pin these
+  # to the cluster's node/pod CIDR(s) in production; [0.0.0.0/0] (or IPv6
+  # ::/0) is an explicit opt-in to any destination. An empty list omits
+  # nothing by itself but fails the render when apiserverPodPorts is
+  # non-empty; set apiserverPodPorts: [] to omit the post-DNAT rule.
+  apiserverPodCIDRs: []

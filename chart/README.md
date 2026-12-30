@@ -5,10 +5,10 @@ Helm chart for Weftplane Gateway
 
 ## Install
 
-From the OCI registry (pinned release, chart 1.0.1):
+From the OCI registry (pinned release, chart 1.0.2):
 
 ```sh
-helm install weftplane-gateway oci://ghcr.io/weftplane/weftplane-gateway --version 1.0.1
+helm install weftplane-gateway oci://ghcr.io/weftplane/weftplane-gateway --version 1.0.2
 ```
 
 Or from a checkout of this repository:
@@ -25,7 +25,9 @@ the OCI path above for release installs.
 
 | Key | Default | Description |
 |---|---|---|
-| `replicaCount` | `2` | Deployment replicas (design-gateway.md §9: 2–N; PDB `minAvailable: 1`) |
+| `replicaCount` | `2` | Initial Deployment replicas (design-gateway.md §9: 2–N; PDB `minAvailable: 1`); the HPA owns scaling when `autoscaling.enabled` |
+| `autoscaling.enabled` / `minReplicas` / `maxReplicas` / `targetCPUUtilizationPercentage` | `true` / `2` / `10` / `70` | HorizontalPodAutoscaler (`autoscaling/v2`) over CPU utilization; disabled = fixed `replicaCount` |
+| `autoscaling.extraMetrics` | `[]` | Custom HPA metrics appended verbatim to `spec.metrics` (e.g. an in-flight-streams Pods/External metric adapter) |
 | `image.repository` | `ghcr.io/weftplane/weftplane-gateway` | Container image |
 | `image.tag` | `""` (chart `appVersion`) | Image tag |
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy |
@@ -36,47 +38,69 @@ the OCI path above for release installs.
 | `service.type` | `ClusterIP` | Service type; `service.agentPort`/`internalPort`/`opsPort` mirror the container ports |
 | `agentTls.secretName` | `""` | Secret with `tls.crt`/`tls.key` terminating 8443; empty = plaintext (dev only, logged) |
 | `internalTls.secretName` / `clientCASecret` / `clientCAKey` | `""` / `""` / `ca.crt` | **Required for the internal listener**: 9443 is mTLS-only — server cert/key and client CA must all be set (three pieces, possibly across two secrets) or startup fails; there is no plaintext dev posture on 9443 |
-| `leaseKeys.secretName` / `currentKey` / `previousKey` | `""` / `current.pem` / `""` | Pre-provisioned Secret holding the gateway's ES256 lease-signing keys (§5.8); private key material never renders from values. `previousKey` is set only during a rotation window (90-day dual-key overlap). Requires `postgres.host` and `clusterName` |
+| `leaseKeys.secretName` / `currentKey` / `previousKey` | `""` / `current.pem` / `""` | Pre-provisioned Secret holding the gateway's ES256 lease-signing keys (§5.8); private key material never renders from values. `previousKey` is set only during a rotation window (90-day dual-key overlap). `postgres.host` and `clusterName` are required **by the process at startup** when lease keys are wired (the chart does not enforce them at render time): without the durable store the process exits with `WFP_LEASE_KEY_CURRENT set but WFP_PG_HOST unset`; without `clusterName` the internal listener fails startup |
 | `clusterName` | `""` | The cluster's own name — the first segment of release refs this gateway serves |
 | `internalAllowedSAs` | `""` | 9443 caller allowlist override (§5.8): `ns/<ns>/sa/<name>` (namespace-pinned) or `sa/<name>` entries, comma-separated |
-| `keysNamespace` | `weftplane-keys` | Namespace the vault reader resolves labeled provider-key Secrets from (§7.2) |
+| `keysNamespace` | `weftplane-keys` | Rendered as `WFP_KEYS_NAMESPACE`; reserved for the labeled-Secret vault reader (§7.2). The current binary resolves provider keys from `WFP_PROVIDER_KEY_*` env vars and does not yet read Kubernetes Secrets |
 | `gate.url` | `""` | Gate internal URL for `wfpolicy/v1` pulls (§5.9); unset = fail-closed policy. Setting it render-requires `gate.clientCertSecret` and `gate.caSecret` (the gate's 9443 is mTLS-only) |
 | `gate.clientCertSecret` / `gate.caSecret` / `gate.caKey` | `""` / `""` / `ca.crt` | mTLS client leaf (CN-only `sa/gateway`) for the pull + the CA verifying the Gate serving cert; the first two become required at render when `gate.url` is set |
 | `core.url` | `""` | Reserved; injected as `WFP_CORE_URL` when set, but the gateway does not read it or push `io.weftplane.gateway.decision` events. Leave empty |
 | `lens.ingestURL` | `""` | Lens ingest API for `usage.v1` batches (§5.5) |
 | `lens.ingestTokenSecret` | `""` | Secret read at key `token` as the per-cluster ingest Authorization bearer |
 | `lens.ingestNamespace` / `lens.ingestPort` | `""` / `0` | NetworkPolicy egress target for the lens-ingest service; templates default to `weftplane-system` / `443` (dev placements override, e.g. plaintext `4318`) |
-| `postgres.*` | `""` | Postgres `gateway` schema via the Gateway's own DB role (§4.1); unset = in-memory only (reservations do not survive replica restarts) |
+| `postgres.*` | `""` | Postgres `gateway` schema via the Gateway's own DB role (§4.1): durable usage outbox, idempotency keys, leases, and **durable budget counters** (`gateway.budget_counters`, loaded on cold/stale counters and persisted on reserve/reconcile/release). Unset = in-memory only: metering queue, idempotency, and budget counters do not survive replica restarts, and leases are unavailable (lease keys refuse to start) |
 | `postgres.networkNamespace` | `""` | When set, scopes the NetworkPolicy DB-egress allow to that namespace; unset renders an explicit any-destination allow on the DB port (the host is usually a DNS name, which NetworkPolicy cannot express) |
 | `serviceAccount.create` / `name` | `true` / `""` | Render the ServiceAccount (RBAC deny-by-default: TokenReview create + agentreleases get/list/watch only); optional name override |
-| `features.*` | `true` | `gateway.mcpProxy` / `gateway.a2a` / `gateway.directPath` feature flags (§9). **Not wired by this chart** — present in `values.yaml` only; no template renders them and changing them has no effect |
-| `rateLimits.*` | §7.5 defaults | Per-replica rate-limit defaults (§7.5). **Not wired by this chart** — present in `values.yaml` only; no template or env var consumes them |
-| `bodyCaptureDefault` | `false` | Deny-side body-capture default (§7.4). **Not wired by this chart** — present in `values.yaml` only; changing it has no effect |
+| `features.mcpProxy` / `features.a2a` | `true` / `true` | Render to `WFP_FEATURE_MCP_PROXY` / `WFP_FEATURE_A2A`: gate the `/v1/mcp` and `/v1/a2a` proxies at runtime; `false` makes the route answer 501 (`not-implemented`) |
+| `features.directPath` | `true` | Renders to `WFP_FEATURE_DIRECT_PATH` and is read/logged at startup; the gateway never proxies `routing.mode: direct` documents (Gate/Operator own direct-path rendering and Gate-pack can deny it, §11) |
+| `a2aPeers` | `[]` | A2A peer registry (`WFP_A2A_PEERS`, JSON): entries `{workspace, release, digest, url, inCluster}` mapping an allowlisted peer identity (must match the origin policy's `a2a.peers`) to its gateway ingress URL. `url` must target the peer Gateway's `/v1/a2a` endpoint (e.g. `https://peer.example/v1/a2a`); an empty or `/` path is normalized to `/v1/a2a`. Unlisted peers fail closed with 403 `a2a-peer-not-allowed`; empty = deny all peers. Non-in-cluster URLs must be `https://`; `inCluster: true` allows plain `http://` over the cluster network |
+| `rateLimits.exchangePerCaller` | `30` | `WFP_EXCHANGE_RATE_PER_MIN`: `/v1/token/exchange` attempts per caller per minute (each costs a TokenReview) |
+| `rateLimits.concurrentPerRelease` / `concurrentPerWorkspace` | `10` / `200` | `WFP_CONCURRENT_PER_RELEASE` / `WFP_CONCURRENT_PER_WORKSPACE`: in-flight model-route concurrency caps (429 `rate-limited` when full) |
+| `rateLimits.modelPerWorkspace` / `modelPerRelease` / `modelTokensPerMinute` / `mcpPerWorkspace` / `mcpPerRelease` / `a2aPerWorkspace` | §7.5 defaults | **Reserved** — present in `values.yaml` only; no template or process code consumes them yet |
+| `bodyCaptureDefault` | `false` | Deny-side body-capture default (§7.4). **Reserved** — `usage.v1` records never carry bodies and no body-capture path exists; changing it has no effect |
 | `providerEgress` | `[api.anthropic.com:443, api.openai.com:443]` | Provider API egress values. **Not a per-host allowlist:** any non-empty value renders a single any-destination `:443` allow rule (the listed hosts are not parsed); empty disables the rule. Use an egress proxy/cluster policy to narrow provider access |
 | `networkPolicy.enabled` | `true` | Default-deny NetworkPolicy with the §7.7 allows; set `false` when a cluster-wide default-deny policy already governs the namespace |
 | `networkPolicy.dnsPorts` | `[53, 853]` | DNS egress ports |
 | `networkPolicy.studioIngressNamespaces` | `[]` | Namespaces allowed to reach the agent port with a projected token (H-2(b)); the studio is not an agent namespace and must not wear the agent-namespace label |
 | `networkPolicy.gateCoreEgressNamespaces` | `[weftplane-system]` | Namespaces hosting the Gate/Core services the gateway dials at `:9443`; the egress rule renders when `gate.url` or `core.url` is set. Gate policy pull is the only wired dial today (`core.url` is reserved), and NetworkPolicy cannot express DNS names, so the namespace is the boundary |
-| `networkPolicy.apiServerCIDR` | `""` | Control-plane CIDR for the AgentRelease watcher + TokenReview calls; rendered only when `leaseKeys.secretName` is set. The ipBlock rule hardcodes port 443 — see below |
+| `networkPolicy.a2aPeerEgressNamespaces` | `[]` | Namespaces hosting in-cluster A2A peers (rendered when `a2aPeers` is non-empty): egress to those namespaces on `agentPort`. External https peers ride the `providerEgress` `:443` allowance (so use port 443, or widen egress separately) |
+| `networkPolicy.apiServerCIDR` | `""` | Pre-DNAT control-plane Service CIDR for the AgentRelease watcher + TokenReview `:443` allow; rendered only when `leaseKeys.secretName` is set. On post-DNAT CNIs see `networkPolicy.apiserverPodPorts` below |
+| `networkPolicy.apiserverPodPorts` | `[6443]` | Post-DNAT apiserver pod/node TCP ports (integers 1..65535) for the AgentRelease watcher + TokenReview path when `leaseKeys.secretName` is set; non-empty requires `networkPolicy.apiserverPodCIDRs`; `[]` omits the rule for CNIs that preserve port 443; falsey scalars (`0`, `false`, `""`) and invalid entries fail the render — see below |
+| `networkPolicy.apiserverPodCIDRs` | `[]` | Destination CIDR(s) (IPv4 or IPv6) for the post-DNAT apiserver allow, rendered as one `ipBlock` per CIDR under the same `leaseKeys.secretName` gate. Pin to the cluster's node/pod CIDRs in production; `[0.0.0.0/0]` or `::/0` is an explicit any-destination opt-in. Empty with non-empty `apiserverPodPorts` fails the render — set `apiserverPodPorts: []` to omit the rule — see below |
 | `resources` | design-gateway.md §9 baseline | Pod resources |
-| `probes.livenessPath` / `readinessPath` | `/healthz` / `/readyz` | Probe paths |
+| `probes.livenessPath` / `readinessPath` | `/healthz` / `/readyz` | Probe paths. `/readyz` checks at least one adapter is compiled in, plus — when wired — the Gate policy-pull probe (`gate.url`) and the Postgres gateway-schema ping (`postgres.host`); any failing dependency answers 503 |
 
-### `networkPolicy.apiServerCIDR` and the port-443 hardcode
+### `networkPolicy.apiServerCIDR`, `networkPolicy.apiserverPodPorts`, and `networkPolicy.apiserverPodCIDRs`
 
-The `apiServerCIDR` ipBlock rule **hardcodes `- port: 443`**
-(`templates/networkpolicy.yaml`). On distributions where kube-apiserver
-serves a different pod-side port — kubeadm/RKE2/k3s style hosts DNAT
-`6443` to the apiserver — NetworkPolicies match post-DNAT, so TokenReview
-and AgentRelease-watch egress blackholes when `apiServerCIDR` is set (the
-gateway chart has no pod-port knob). Workarounds: leave `apiServerCIDR`
-unset, ensure the apiserver is reachable on pod port 443, or pin the CIDR
-knowing 443 is the only port allowed.
+`apiServerCIDR` renders a `:443` ipBlock allow for the AgentRelease watcher
+(`list/watch`) and TokenReview path when `leaseKeys.secretName` is set
+(`templates/networkpolicy.yaml`). It follows the pre-DNAT control-plane
+Service VIP convention.
+
+On Calico/Canal/RKE2-style CNIs, NetworkPolicy is evaluated after kube-proxy
+DNATs `kubernetes.default:443` to the apiserver's node/pod port (commonly
+`6443`), so a `:443` rule alone blackholes. `apiserverPodPorts` (default
+`[6443]`) adds a TCP allow for each listed integer port (1..65535; invalid
+entries and falsey scalars `0`/`false`/`""` fail the render) under the same
+`leaseKeys.secretName` gate. The destination is the post-DNAT apiserver
+node/pod IP, not the Service VIP.
+
+`apiserverPodCIDRs` (default `[]`) supplies the destination scope: the chart
+renders one `ipBlock` per validated IPv4/IPv6 CIDR in a single egress rule
+alongside the validated ports. Pin it to the cluster's node/pod CIDRs in
+production; `[0.0.0.0/0]` (or `::/0`) is an explicit opt-in to any
+destination. A non-empty `apiserverPodPorts` with an empty
+`apiserverPodCIDRs` fails the render; set `apiserverPodPorts: []` to omit
+the post-DNAT rule on CNIs that preserve port 443 (`[]`, `"[]"`, and `{}`
+are valid opt-outs). Invalid CIDRs fail the render. The `apiServerCIDR`
+`:443` rule is unchanged.
 
 The ClusterRole grants exactly what the shipped code paths use:
 `tokenreviews` create (the `/v1/token/exchange` service-account path) and
 `agentreleases` get/list/watch (the digest watcher behind lease refresh and
 revocation). The ServiceAccount automounts its token only when
 `leaseKeys.secretName` is set; otherwise it renders with
-`automountServiceAccountToken: false`. Provider-key Secrets in
-`keysNamespace` are resolved at request time by the vault reader; the chart
-never renders key material.
+`automountServiceAccountToken: false`. The current vault reader is env-backed
+(`WFP_PROVIDER_KEY_*`); labeled-Secret resolution in `keysNamespace` is the
+§7.2 target and the chart grants no Secret access. The chart never renders
+key material — do not put provider keys in values.

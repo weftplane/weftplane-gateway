@@ -177,3 +177,89 @@ func TestTokenHashStable(t *testing.T) {
 		t.Fatal("token hash not a stable digest")
 	}
 }
+
+func TestOriginCodecRoundtripAndRejects(t *testing.T) {
+	signers := testSigners(t, 2)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	codec := &OriginCodec{
+		Signer: signers[0],
+		Keys:   VerifyKeys(signers),
+		Now:    func() time.Time { return now },
+	}
+	want := OriginClaims{
+		OriginLeaseID: "lease-origin",
+		ReleaseRef:    "cluster/ns/agent-a",
+		ReleaseDigest: "sha256:" + strings.Repeat("b", 64),
+		WorkspaceID:   "ws-1",
+		ProjectID:     "pj-1",
+		Hops:          1,
+	}
+	token, err := codec.Mint(want)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	got, err := codec.Verify(token)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if got.OriginLeaseID != want.OriginLeaseID || got.ReleaseRef != want.ReleaseRef ||
+		got.ReleaseDigest != want.ReleaseDigest || got.WorkspaceID != want.WorkspaceID ||
+		got.ProjectID != want.ProjectID || got.Hops != want.Hops {
+		t.Errorf("claims = %+v, want %+v", got, want)
+	}
+	if got.Expires != now.Add(OriginContextTTL).Unix() {
+		t.Errorf("exp = %d, want %d", got.Expires, now.Add(OriginContextTTL).Unix())
+	}
+
+	// Origin contexts are not lease tokens and lease tokens are not contexts.
+	if _, err := Verify(VerifyKeys(signers), token, now); err != ErrInvalidToken {
+		t.Errorf("lease Verify accepted origin context: %v", err)
+	}
+	leaseToken, err := signers[0].Mint(Claims{LeaseID: "l", Aud: []string{AudiencePrefix + "a2a"}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := codec.Verify(leaseToken); err != ErrInvalidToken {
+		t.Errorf("origin Verify accepted lease token: %v", err)
+	}
+
+	// Expired context.
+	expiredCodec := &OriginCodec{Signer: signers[0], Keys: VerifyKeys(signers), Now: func() time.Time { return now.Add(OriginContextTTL + time.Second) }}
+	if _, err := expiredCodec.Verify(token); err != ErrInvalidToken {
+		t.Errorf("expired context accepted: %v", err)
+	}
+
+	// Wrong signing key/signature.
+	rogue := testSigners(t, 1)
+	rogueCodec := &OriginCodec{Signer: rogue[0], Keys: VerifyKeys(rogue), Now: func() time.Time { return now }}
+	if _, err := codec.Verify(mustMintOrigin(t, rogueCodec, want)); err != ErrInvalidToken {
+		t.Errorf("foreign-origin context accepted: %v", err)
+	}
+
+	// Missing signer/verifier and incomplete claims fail closed.
+	if _, err := (&OriginCodec{Now: func() time.Time { return now }}).Mint(want); err == nil {
+		t.Error("mint without signer succeeded")
+	}
+	if _, err := (&OriginCodec{Signer: signers[0], Now: func() time.Time { return now }}).Verify(token); err != ErrInvalidToken {
+		t.Error("verify without keys succeeded")
+	}
+	bad := want
+	bad.Hops = -1
+	if _, err := codec.Mint(bad); err == nil {
+		t.Error("mint accepted negative hops")
+	}
+	bad = want
+	bad.OriginLeaseID = ""
+	if _, err := codec.Mint(bad); err == nil {
+		t.Error("mint accepted missing origin lease")
+	}
+}
+
+func mustMintOrigin(t *testing.T, c *OriginCodec, claims OriginClaims) string {
+	t.Helper()
+	token, err := c.Mint(claims)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	return token
+}

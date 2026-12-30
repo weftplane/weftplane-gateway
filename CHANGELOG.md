@@ -2,6 +2,33 @@
 
 Inference and agent-traffic gateway: policy routing, metering, leases.
 
+## v1.0.2 (2026-12-30)
+
+### Added
+
+- `/metrics` now exports budget counters: accepted reservations
+  (`weftplane_gateway_budget_reservations_total`), degraded reservations
+  from durable persist failures (`weftplane_gateway_budget_degraded_total`),
+  denials by reason (`weftplane_gateway_budget_denied_total{reason="exceeded|unavailable|rate_limited"}`),
+  and durable persist errors by operation
+  (`weftplane_gateway_budget_persist_errors_total{operation="reserve|reconcile|release"}`).
+
+### Fixed
+
+- NetworkPolicy now allows destination-scoped post-DNAT kube-apiserver pod
+  egress via `networkPolicy.apiserverPodPorts` (default `[6443]`; `[]` opts
+  out) and `networkPolicy.apiserverPodCIDRs` (default `[]`; one `ipBlock` per
+  validated IPv4/IPv6 CIDR; pin to node/pod CIDRs, `[0.0.0.0/0]` or `::/0`
+  is an explicit any-destination opt-in) for the AgentRelease watcher and
+  TokenReview path. A non-empty port list with no CIDRs fails the render
+  (use `apiserverPodPorts: []` to omit the rule), and falsey scalar port
+  values (`0`, `false`, `""`) are rejected rather than silently disabling
+  the rule (`[]`/`"[]"`/`{}` remain valid opt-outs). On Calico/Canal/RKE2-style
+  CNIs the existing `apiServerCIDR` `:443` rule alone did not match after
+  kube-proxy DNAT, so TokenReview returned 503 `token-review-unavailable`
+  and the watcher could not list/watch. The `apiServerCIDR` `:443` rule is
+  unchanged.
+
 ## v1.0.1 (2026-12-05)
 
 Re-cut from the consolidated post-GA main; republishes the component's

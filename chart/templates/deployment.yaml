@@ -51,6 +51,22 @@ spec:
               value: {{ .Values.internalPort | quote }}
             - name: OPS_PORT
               value: {{ .Values.opsPort | quote }}
+            - name: WFP_FEATURE_MCP_PROXY
+              value: {{ .Values.features.mcpProxy | quote }}
+            - name: WFP_FEATURE_A2A
+              value: {{ .Values.features.a2a | quote }}
+            - name: WFP_FEATURE_DIRECT_PATH
+              value: {{ .Values.features.directPath | quote }}
+            {{- if .Values.a2aPeers }}
+            - name: WFP_A2A_PEERS
+              value: {{ .Values.a2aPeers | toJson | quote }}
+            {{- end }}
+            - name: WFP_EXCHANGE_RATE_PER_MIN
+              value: {{ .Values.rateLimits.exchangePerCaller | quote }}
+            - name: WFP_CONCURRENT_PER_RELEASE
+              value: {{ .Values.rateLimits.concurrentPerRelease | quote }}
+            - name: WFP_CONCURRENT_PER_WORKSPACE
+              value: {{ .Values.rateLimits.concurrentPerWorkspace | quote }}
             - name: WFP_KEYS_NAMESPACE
               value: {{ .Values.keysNamespace | quote }}
             {{- if .Values.gate.url }}

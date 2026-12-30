@@ -1,11 +1,16 @@
 name: release
 
-# Build and push the container image to GHCR on version tags.
-# Phase 6 hardening (deliberately absent): cosign keyless image signing and
-# SBOM attestation attach to this workflow per the platform supply-chain plan.
+# Build and push the container image to GHCR on version tags, then sign
+# the pushed digest keyless with cosign and attach an SPDX JSON SBOM
+# attestation (design-gateway.md §9 supply-chain posture).
 on:
   push:
     tags: ["v*"]
+
+env:
+  COSIGN_VERSION: v2.4.1
+  SYFT_VERSION: v1.14.0
+  IMAGE: ghcr.io/weftplane/weftplane-gateway
 
 permissions:
   contents: read
@@ -17,6 +22,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write # cosign keyless OIDC (Fulcio/Rekor)
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,6 +35,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -41,6 +48,47 @@ jobs:
           tags: |
             ghcr.io/weftplane/weftplane-gateway:${{ github.ref_name }}
             ghcr.io/weftplane/weftplane-gateway:latest
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install cosign and syft
+        run: |
+          go install "github.com/sigstore/cosign/v2/cmd/cosign@${COSIGN_VERSION}"
+          go install "github.com/anchore/syft/cmd/syft@${SYFT_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Sign image digest (cosign keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Generate SBOM (SPDX JSON)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: syft "${IMAGE}@${DIGEST}" -o spdx-json=sbom.spdx.json
+
+      - name: Attest SBOM (cosign)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+
+      - name: Verify signature and SBOM attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          CERT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          cosign verify \
+            --certificate-identity "${CERT_IDENTITY}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE}@${DIGEST}"
+          cosign verify-attestation \
+            --type spdxjson \
+            --certificate-identity "${CERT_IDENTITY}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE}@${DIGEST}"
 
   publish-chart:
     name: Publish Helm chart to GHCR (OCI)

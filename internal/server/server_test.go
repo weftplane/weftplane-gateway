@@ -2,17 +2,24 @@ package server
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/weftplane/weftplane-gateway/internal/a2a"
+	"github.com/weftplane/weftplane-gateway/internal/a2apeers"
 	"github.com/weftplane/weftplane-gateway/internal/adapter"
 	"github.com/weftplane/weftplane-gateway/internal/budget"
 	"github.com/weftplane/weftplane-gateway/internal/exchange"
@@ -101,6 +108,18 @@ func (s staticResolver) Resolve(context.Context, string) (*Lease, error) {
 	return s.lease, nil
 }
 
+type tokenResolver struct {
+	want  string
+	lease *Lease
+}
+
+func (r tokenResolver) Resolve(_ context.Context, token string) (*Lease, error) {
+	if token != r.want || r.lease == nil {
+		return nil, errors.New("unknown lease token")
+	}
+	return r.lease, nil
+}
+
 type memSink struct{ recs []metering.Record }
 
 func (m *memSink) Send(_ context.Context, batch []metering.Record) error {
@@ -111,16 +130,33 @@ func (m *memSink) Send(_ context.Context, batch []metering.Record) error {
 type testA2APeers struct{}
 
 func (testA2APeers) Resolve(policy.A2APeer) (string, bool, error) {
-	return "", false, errors.New("discovery is wave 2")
+	return "", false, errors.New("peer registry is not configured")
 }
 
 type fakeA2AValidator struct{}
 
 func (fakeA2AValidator) ValidateOrigin(context.Context, string) (*a2a.Origin, error) {
 	return &a2a.Origin{
-		ReleaseDigest: digest, WorkspaceID: "ws", LeaseID: "l1",
+		ReleaseRef: "c/ns/rel", ReleaseDigest: digest, WorkspaceID: "ws", ProjectID: "pj", LeaseID: "l1",
 		Release: metering.ReleaseRef{Cluster: "c", Namespace: "ns", Name: "rel", Digest: digest},
 	}, nil
+}
+
+func testOriginCodec(t *testing.T) *lease.OriginCodec {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalECPrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signers, err := lease.LoadKeys(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &lease.OriginCodec{Signer: signers[0], Keys: lease.VerifyKeys(signers)}
 }
 
 const digest = "sha256:t"
@@ -180,7 +216,7 @@ func harness(t *testing.T, primary string) harnessT {
 	srv := New(Config{
 		Router:   rt,
 		MCP:      mcp.New(mcp.Deps{Policies: pol, Meter: met}),
-		A2A:      a2a.New(a2a.Deps{Policies: pol, Validator: fakeA2AValidator{}, Meter: met}),
+		A2A:      a2a.New(a2a.Deps{Policies: pol, Validator: fakeA2AValidator{}, Meter: met, Origins: testOriginCodec(t)}),
 		A2APeers: testA2APeers{},
 		Resolver: staticResolver{lease},
 	})
@@ -540,7 +576,10 @@ type staticPeers struct{ url string }
 func (s staticPeers) Resolve(policy.A2APeer) (string, bool, error) { return s.url, true, nil }
 
 func TestA2AForwardHappyPath(t *testing.T) {
+	codec := testOriginCodec(t)
+	var peerReq *http.Request
 	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerReq = r.Clone(r.Context())
 		if got := r.Header.Get(a2a.HopHeader); got != "1" {
 			t.Errorf("hop header = %q, want 1", got)
 		}
@@ -559,7 +598,7 @@ func TestA2AForwardHappyPath(t *testing.T) {
 	srv := docHarness(t, doc,
 		[]budget.ScopeCap{{Scope: "release/c/ns/rel", Window: budget.WindowRun, Cap: 1_000_000}},
 		func(cfg *Config, pol *policy.Cache, met *metering.Emitter) {
-			cfg.A2A = a2a.New(a2a.Deps{Policies: pol, Validator: fakeA2AValidator{}, Budgets: budget.NewEngine(budget.NoopStore{}), Meter: met})
+			cfg.A2A = a2a.New(a2a.Deps{Policies: pol, Validator: fakeA2AValidator{}, Budgets: budget.NewEngine(budget.NoopStore{}), Meter: met, Origins: codec})
 			cfg.A2APeers = staticPeers{url: peer.URL}
 		})
 
@@ -582,6 +621,355 @@ func TestA2AForwardHappyPath(t *testing.T) {
 	}
 	if w.Header().Get("X-Request-Id") == "" {
 		t.Errorf("X-Request-Id missing")
+	}
+	if peerReq == nil {
+		t.Fatal("peer not dialed")
+	}
+	if got := peerReq.Header.Get("Authorization"); got != "Bearer t" {
+		t.Errorf("peer Authorization = %q, want forwarded lease", got)
+	}
+	claims, err := codec.Verify(peerReq.Header.Get(a2a.OriginContextHeader))
+	if err != nil {
+		t.Fatalf("peer origin context invalid: %v", err)
+	}
+	if claims.OriginLeaseID != "l1" || claims.Hops != 1 {
+		t.Errorf("peer origin claims = %+v", claims)
+	}
+}
+
+func TestA2AInboundOriginContextValidation(t *testing.T) {
+	codec := testOriginCodec(t)
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"pong":true}`))
+	}))
+	defer peer.Close()
+
+	doc := &policy.Document{
+		Schema:        policy.SchemaVersion,
+		ReleaseDigest: digest,
+		Routing:       policy.Routing{Mode: "gateway", Primary: &policy.Candidate{Provider: "ok-a", Model: "m-a"}},
+		A2A:           policy.A2A{MaxHops: 2, Peers: []policy.A2APeer{{Workspace: "ws2", Release: "rel2", Digest: digest}}},
+	}
+	srv := docHarness(t, doc,
+		[]budget.ScopeCap{{Scope: "release/c/ns/rel", Window: budget.WindowRun, Cap: 1_000_000}},
+		func(cfg *Config, pol *policy.Cache, met *metering.Emitter) {
+			cfg.A2A = a2a.New(a2a.Deps{Policies: pol, Validator: fakeA2AValidator{}, Budgets: budget.NewEngine(budget.NoopStore{}), Meter: met, Origins: codec})
+			cfg.A2APeers = staticPeers{url: peer.URL}
+		})
+
+	ctxToken, err := codec.Mint(lease.OriginClaims{
+		OriginLeaseID: "l1", ReleaseRef: "c/ns/rel", ReleaseDigest: digest,
+		WorkspaceID: "ws", ProjectID: "pj", Hops: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/a2a", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer t")
+	req.Header.Set(a2a.OriginContextHeader, ctxToken)
+	req.Header.Set(a2a.OriginDigestHeader, digest)
+	req.Header.Set(a2a.OriginLeaseHeader, "l1")
+	req.Header.Set(a2a.HopHeader, "1")
+	req.Header.Set("X-WFP-Peer-Workspace", "ws2")
+	req.Header.Set("X-WFP-Peer-Release", "rel2")
+	req.Header.Set("X-WFP-Peer-Digest", digest)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid inbound context = %d %s", w.Code, w.Body.String())
+	}
+
+	// A header claiming another origin than the resolved lease is 401.
+	req = httptest.NewRequest(http.MethodPost, "/v1/a2a", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer t")
+	req.Header.Set(a2a.OriginContextHeader, ctxToken)
+	req.Header.Set(a2a.OriginDigestHeader, digest)
+	req.Header.Set(a2a.OriginLeaseHeader, "other-lease")
+	req.Header.Set(a2a.HopHeader, "1")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("mismatched origin headers = %d %s, want 401", w.Code, w.Body.String())
+	}
+
+	// Hop header mismatching the signed context is 401.
+	req = httptest.NewRequest(http.MethodPost, "/v1/a2a", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer t")
+	req.Header.Set(a2a.OriginContextHeader, ctxToken)
+	req.Header.Set(a2a.OriginDigestHeader, digest)
+	req.Header.Set(a2a.OriginLeaseHeader, "l1")
+	req.Header.Set(a2a.HopHeader, "0")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("signed hop mismatch = %d %s, want 401", w.Code, w.Body.String())
+	}
+}
+
+func TestA2AForwardedHopAuthenticatesAtPeerGateway(t *testing.T) {
+	codec := testOriginCodec(t)
+	const originToken = "origin-lease-token"
+	peerLease := &Lease{
+		ReleaseRef: "c/ns/rel", ReleaseDigest: digest, WorkspaceID: "ws", ProjectID: "pj", LeaseID: "l1",
+		Release:   metering.ReleaseRef{Cluster: "c", Namespace: "ns", Name: "rel", Digest: digest},
+		Audiences: []string{lease.AudiencePrefix + "a2a"},
+	}
+	// The peer policy is unavailable: reaching 429 policy-unavailable proves
+	// requireLease accepted the forwarded origin bearer and Forward verified
+	// the signed context against the resolved lease (failures are 401).
+	peerPol := policy.NewCache(policy.FetcherFunc(func(_ context.Context, _ string) (*policy.Document, error) {
+		return nil, errors.New("gate down")
+	}))
+	peerSrv := New(Config{
+		A2A: a2a.New(a2a.Deps{
+			Policies: peerPol, Validator: fakeA2AValidator{},
+			Budgets: budget.NewEngine(budget.NoopStore{}),
+			Meter:   metering.New(&memSink{}, metering.Options{BatchSize: 1}),
+			Origins: codec,
+		}),
+		A2APeers: staticPeers{url: "http://unused.invalid/v1/a2a"},
+		Resolver: tokenResolver{want: originToken, lease: peerLease},
+	})
+	peer := httptest.NewServer(peerSrv)
+	defer peer.Close()
+
+	originDoc := &policy.Document{
+		Schema: policy.SchemaVersion, ReleaseDigest: digest,
+		Budget: policy.Budget{PerRunMaxTokens: 1_000_000},
+		A2A:    policy.A2A{Peers: []policy.A2APeer{{Workspace: "ws2", Release: "rel2", Digest: digest}}},
+	}
+	originPol := policy.NewCache(policy.FetcherFunc(func(_ context.Context, _ string) (*policy.Document, error) { return originDoc, nil }))
+	originSrv := New(Config{
+		A2A: a2a.New(a2a.Deps{
+			Policies: originPol, Validator: fakeA2AValidator{},
+			Budgets: budget.NewEngine(budget.NoopStore{}),
+			Meter:   metering.New(&memSink{}, metering.Options{BatchSize: 1}),
+			Origins: codec,
+		}),
+		A2APeers: staticPeers{url: peer.URL + "/v1/a2a"},
+		Resolver: staticResolver{lease: &Lease{
+			ReleaseRef: "c/ns/rel", ReleaseDigest: digest, WorkspaceID: "ws", ProjectID: "pj", LeaseID: "l1",
+			Release:   metering.ReleaseRef{Cluster: "c", Namespace: "ns", Name: "rel", Digest: digest},
+			Audiences: []string{lease.AudiencePrefix + "a2a"},
+		}},
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/a2a", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+originToken)
+	req.Header.Set("X-WFP-Peer-Workspace", "ws2")
+	req.Header.Set("X-WFP-Peer-Release", "rel2")
+	req.Header.Set("X-WFP-Peer-Digest", digest)
+	originSrv.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "policy-unavailable") {
+		t.Fatalf("peer handoff = %d %s, want 429 policy-unavailable after auth/origin validation", w.Code, w.Body.String())
+	}
+}
+
+func TestA2ATwoGatewayHopReResolvesPeerIdentity(t *testing.T) {
+	codec := testOriginCodec(t)
+	const originToken = "origin-lease-token"
+	origin := &Lease{
+		ReleaseRef: "c/ns/rel", ReleaseDigest: digest, WorkspaceID: "ws", ProjectID: "pj", LeaseID: "l1",
+		Release:   metering.ReleaseRef{Cluster: "c", Namespace: "ns", Name: "rel", Digest: digest},
+		Scopes:    []budget.ScopeCap{{Scope: "release/c/ns/rel", Window: budget.WindowRun, Cap: 1_000_000}},
+		Audiences: []string{lease.AudiencePrefix + "a2a"},
+	}
+	peer := policy.A2APeer{Workspace: "ws2", Release: "rel2", Digest: "sha256:peer"}
+	other := policy.A2APeer{Workspace: "ws3", Release: "rel3", Digest: "sha256:other"}
+	doc := &policy.Document{
+		Schema:        policy.SchemaVersion,
+		ReleaseDigest: digest,
+		Budget:        policy.Budget{PerRunMaxTokens: 1_000_000},
+		A2A:           policy.A2A{MaxHops: 2, Peers: []policy.A2APeer{peer, other}},
+	}
+	policyFor := func() *policy.Cache {
+		return policy.NewCache(policy.FetcherFunc(func(_ context.Context, _ string) (*policy.Document, error) {
+			return doc, nil
+		}))
+	}
+
+	type captured struct {
+		path   string
+		header http.Header
+	}
+	var mu sync.Mutex
+	var atB, atAgent []captured
+	capture := func(r *http.Request) captured {
+		return captured{path: r.URL.Path, header: r.Header.Clone()}
+	}
+
+	agentEndpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		atAgent = append(atAgent, capture(r))
+		mu.Unlock()
+		w.Header().Set(a2a.UsageInHeader, "100")
+		w.Header().Set(a2a.UsageOutHeader, "50")
+		_, _ = w.Write([]byte(`{"agent":"ok"}`))
+	}))
+	defer agentEndpoint.Close()
+
+	bPeers, err := a2apeers.New([]a2apeers.Entry{{
+		Workspace: peer.Workspace, Release: peer.Release, Digest: peer.Digest,
+		URL: agentEndpoint.URL, InCluster: true,
+	}})
+	if err != nil {
+		t.Fatalf("B peer registry: %v", err)
+	}
+	bSrv := New(Config{
+		A2A: a2a.New(a2a.Deps{
+			Policies: policyFor(), Validator: fakeA2AValidator{},
+			Budgets: budget.NewEngine(budget.NoopStore{}),
+			Meter:   metering.New(&memSink{}, metering.Options{BatchSize: 1}),
+			Origins: codec,
+		}),
+		A2APeers: bPeers,
+		Resolver: tokenResolver{want: originToken, lease: origin},
+	})
+	gatewayB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		atB = append(atB, capture(r))
+		mu.Unlock()
+		bSrv.ServeHTTP(w, r)
+	}))
+	defer gatewayB.Close()
+
+	aPeers, err := a2apeers.New([]a2apeers.Entry{
+		{Workspace: peer.Workspace, Release: peer.Release, Digest: peer.Digest, URL: gatewayB.URL, InCluster: true},
+		{Workspace: other.Workspace, Release: other.Release, Digest: other.Digest, URL: gatewayB.URL, InCluster: true},
+	})
+	if err != nil {
+		t.Fatalf("A peer registry: %v", err)
+	}
+	gatewayA := New(Config{
+		A2A: a2a.New(a2a.Deps{
+			Policies: policyFor(), Validator: fakeA2AValidator{},
+			Budgets: budget.NewEngine(budget.NoopStore{}),
+			Meter:   metering.New(&memSink{}, metering.Options{BatchSize: 1}),
+			Origins: codec,
+		}),
+		A2APeers: aPeers,
+		Resolver: staticResolver{lease: origin},
+	})
+	send := func(p policy.A2APeer) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/a2a", strings.NewReader(`{"task":"go"}`))
+		req.Header.Set("Authorization", "Bearer "+originToken)
+		req.Header.Set(a2a.PeerWorkspaceHeader, p.Workspace)
+		req.Header.Set(a2a.PeerReleaseHeader, p.Release)
+		req.Header.Set(a2a.PeerDigestHeader, p.Digest)
+		w := httptest.NewRecorder()
+		gatewayA.ServeHTTP(w, req)
+		return w
+	}
+	assertPeer := func(t *testing.T, h http.Header, want policy.A2APeer) {
+		t.Helper()
+		if got := h.Get(a2a.PeerWorkspaceHeader); got != want.Workspace {
+			t.Errorf("peer workspace header = %q, want %q", got, want.Workspace)
+		}
+		if got := h.Get(a2a.PeerReleaseHeader); got != want.Release {
+			t.Errorf("peer release header = %q, want %q", got, want.Release)
+		}
+		if got := h.Get(a2a.PeerDigestHeader); got != want.Digest {
+			t.Errorf("peer digest header = %q, want %q", got, want.Digest)
+		}
+	}
+
+	w := send(peer)
+	if w.Code != http.StatusOK || w.Body.String() != `{"agent":"ok"}` {
+		t.Fatalf("two-gateway hop = %d %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get(a2a.UsageInHeader) != "100" || w.Header().Get(a2a.UsageOutHeader) != "50" {
+		t.Errorf("usage headers not propagated: %v", w.Header())
+	}
+
+	mu.Lock()
+	bReqs := append([]captured(nil), atB...)
+	agentReqs := append([]captured(nil), atAgent...)
+	mu.Unlock()
+	if len(bReqs) != 1 {
+		t.Fatalf("gateway B requests = %d, want 1", len(bReqs))
+	}
+	if bReqs[0].path != "/v1/a2a" {
+		t.Errorf("gateway B path = %q, want /v1/a2a", bReqs[0].path)
+	}
+	if got := bReqs[0].header.Get("Authorization"); got != "Bearer "+originToken {
+		t.Errorf("gateway B Authorization = %q, want forwarded origin bearer", got)
+	}
+	if got := bReqs[0].header.Get(a2a.HopHeader); got != "1" {
+		t.Errorf("gateway B hop = %q, want 1", got)
+	}
+	if got := bReqs[0].header.Get(a2a.OriginDigestHeader); got != digest {
+		t.Errorf("gateway B origin digest = %q", got)
+	}
+	if got := bReqs[0].header.Get(a2a.OriginLeaseHeader); got != "l1" {
+		t.Errorf("gateway B origin lease = %q", got)
+	}
+	assertPeer(t, bReqs[0].header, peer)
+	hopOne, err := codec.Verify(bReqs[0].header.Get(a2a.OriginContextHeader))
+	if err != nil {
+		t.Fatalf("gateway B origin context invalid: %v", err)
+	}
+	if hopOne.Hops != 1 || hopOne.OriginLeaseID != "l1" || hopOne.ReleaseDigest != digest {
+		t.Errorf("gateway B origin claims = %+v", hopOne)
+	}
+
+	if len(agentReqs) != 1 {
+		t.Fatalf("downstream agent requests = %d, want 1", len(agentReqs))
+	}
+	if agentReqs[0].path != "/v1/a2a" {
+		t.Errorf("downstream path = %q, want /v1/a2a", agentReqs[0].path)
+	}
+	if got := agentReqs[0].header.Get(a2a.HopHeader); got != "2" {
+		t.Errorf("downstream hop = %q, want 2", got)
+	}
+	if got := agentReqs[0].header.Get("Authorization"); got != "Bearer "+originToken {
+		t.Errorf("downstream Authorization = %q, want forwarded origin bearer", got)
+	}
+	assertPeer(t, agentReqs[0].header, peer)
+	hopTwo, err := codec.Verify(agentReqs[0].header.Get(a2a.OriginContextHeader))
+	if err != nil {
+		t.Fatalf("downstream origin context invalid: %v", err)
+	}
+	if hopTwo.Hops != 2 || hopTwo.OriginLeaseID != "l1" || hopTwo.ReleaseDigest != digest {
+		t.Errorf("downstream origin claims = %+v", hopTwo)
+	}
+
+	// The peer is allowlisted by the origin policy and configured in A's
+	// registry, so A reaches B; B's own registry is missing it and rejects
+	// with 403 before any downstream dial.
+	w = send(other)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "a2a-peer-not-allowed") {
+		t.Fatalf("unconfigured peer at B = %d %s, want 403 a2a-peer-not-allowed", w.Code, w.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(atB) != 2 {
+		t.Errorf("gateway B requests after denied peer = %d, want 2", len(atB))
+	}
+	if len(atAgent) != 1 {
+		t.Errorf("downstream requests after denied peer = %d, want 1", len(atAgent))
+	}
+}
+
+func TestA2APolicyFailureIs429PolicyUnavailable(t *testing.T) {
+	pol := policy.NewCache(policy.FetcherFunc(func(_ context.Context, _ string) (*policy.Document, error) {
+		return nil, errors.New("gate down")
+	}))
+	cfg := Config{
+		A2A:      a2a.New(a2a.Deps{Policies: pol, Validator: fakeA2AValidator{}, Budgets: budget.NewEngine(budget.NoopStore{}), Origins: testOriginCodec(t)}),
+		A2APeers: staticPeers{url: "http://peer.example"},
+		Resolver: staticResolver{lease: &Lease{
+			ReleaseRef: "c/ns/rel", ReleaseDigest: digest, WorkspaceID: "ws", ProjectID: "pj", LeaseID: "l1",
+			Audiences: []string{lease.AudiencePrefix + "a2a"},
+		}},
+	}
+	srv := New(cfg)
+	req := httptest.NewRequest(http.MethodPost, "/v1/a2a", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer t")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "policy-unavailable") {
+		t.Fatalf("policy failure = %d %s, want 429 policy-unavailable", w.Code, w.Body.String())
 	}
 }
 

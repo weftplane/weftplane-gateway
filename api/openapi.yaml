@@ -11,21 +11,28 @@ info:
 
     Errors are RFC 9457 `application/problem+json` with `type` URIs under
     `https://weftplane.io/problems/…` and extension members `requestId`,
-    `ruleIds`, `details`. Gateway-owned slugs (the emitted set): `lease-invalid`,
+    `ruleIds`, `details`. Gateway-owned slugs: `lease-invalid`,
     `bad-request`, `not-implemented`, `policy-unavailable`,
     `budget-exceeded`, `budget-unavailable`, `cost-exceeded`,
     `rate-limited`, `model-not-allowed`, `provider-unavailable`,
     `mcp-not-allowed`, `tool-not-allowed`, `mcp-unavailable`,
-    `a2a-peer-not-allowed`, `a2a-loop-exceeded`, `a2a-unreachable`.
+    `a2a-peer-not-allowed`, `a2a-loop-exceeded`, `a2a-unreachable`,
+    `origin-context-unavailable`.
 
     Every response carries `X-Request-Id`; W3C `traceparent` propagates
-    inbound to providers. `Idempotency-Key` is reserved for the
-    non-streaming completion endpoint (§5.1); dedup lands with the
-    durable store.
+    inbound to providers. `Idempotency-Key` is honored on the
+    non-streaming completion endpoint (§5.1) when the durable Postgres
+    gateway store is wired (durable claim/replay); without the store the
+    header passes through uninterpreted.
 
-    The internal :9443 ConnectRPC surface (lease refresh for the Operator,
-    runtime-policy pull from Gate, decision events to Core) is proto-owned:
-    see proto/weftplane/gateway/v1/ and the sibling component contracts.
+    The internal :9443 mTLS surface (inbound) serves the ConnectRPC
+    `lease.v1.Refresh` API for the Operator (proto-owned; see
+    proto/weftplane/gateway/v1/ and the sibling component contracts) and
+    the Core-mediated teardown admin routes (`POST /v1/leases/revoke`,
+    `POST /v1/budgets/close`, §5.5 OQ-studio-04); outbound runtime-policy
+    pull dials Gate's `:9443`. Decision events to Core are reserved in v1.
+    The internal routes are intentionally omitted from this agent-facing
+    :8443 document and are reachable only on the internal listener.
 servers:
   - url: https://localhost:8443
     description: Local agent-facing surface.
@@ -57,7 +64,7 @@ paths:
   /readyz:
     get:
       tags: [ops]
-      summary: Readiness probe (policy-pull + DB + at least one adapter initialized)
+      summary: Readiness probe (at least one adapter; policy pull and DB ping when wired)
       operationId: getReadyz
       responses:
         "200":
@@ -339,9 +346,12 @@ paths:
         The adapter renders kagent `RemoteMCPServer.url` pointing here
         (`/v1/mcp/{workspace}/{name}/{full-sha256-digest}`). Per call:
         lease + allowlist (default deny) ⇒ SSRF defenses + IP pinning
-        (§5.6) ⇒ dial upstream from `MCPArtifact` (CR informer) with
-        upstream credentials from the vault reader — never sent to the
-        agent. One `tool.call` attribution record per tool invocation (§5.5).
+        (§5.6) ⇒ resolve the pinned server from the compiled policy's
+        `mcpEgress` allowlist and dial it with upstream credentials from
+        the vault reader — never sent to the agent. One attribution record
+        per proxied call (§5.5). MCP egress is gated by the
+        `features.mcpProxy` chart value (`WFP_FEATURE_MCP_PROXY`); disabled
+        answers `501 not-implemented`.
       operationId: postMcpProxy
       security: [{ bearerAuth: [] }]
       parameters:
@@ -364,10 +374,14 @@ paths:
       responses:
         "200":
           description: Upstream result (SSE pass-through where negotiated).
-        "403":
-          $ref: "#/components/responses/EgressDenied"
         "401":
           $ref: "#/components/responses/LeaseInvalid"
+        "403":
+          $ref: "#/components/responses/EgressDenied"
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+        "502":
+          $ref: "#/components/responses/MCPUnavailable"
     get:
       tags: [mcp]
       summary: MCP proxy — SSE stream (§5.6)
@@ -393,30 +407,51 @@ paths:
       responses:
         "200":
           description: SSE stream from the upstream server.
+        "401":
+          $ref: "#/components/responses/LeaseInvalid"
         "403":
           $ref: "#/components/responses/EgressDenied"
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+        "502":
+          $ref: "#/components/responses/MCPUnavailable"
   /v1/a2a:
     post:
       tags: [a2a]
       summary: A2A endpoint (§5.7 loop guard)
       description: |
         Peer allowlist (default deny — `403 a2a-peer-not-allowed`),
-        lease-anchored origin validation (`401 lease-invalid`),
-        `a2a.maxHops` (default 2) beyond which the call is refused
+        lease-anchored origin validation (`401 lease-invalid`), signed
+        origin context verification (`X-WFP-Origin-Context`), `a2a.maxHops`
+        (default 2) beyond which the call is refused
         `403 a2a-loop-exceeded`, and token spend attributed to
         the originating agent's budget (`429 budget-exceeded` /
-        `429 budget-unavailable` pre-request). A2A protocol version is
-        pinned per release; the JSON-RPC envelope passes
-        through.
+        `429 budget-unavailable` pre-request; policy pull failures are
+        `429 policy-unavailable`). The peer identity
+        (`X-WFP-Peer-Workspace` / `-Release` / `-Digest`) travels on every
+        hop and must match both the origin policy's `a2a.peers` allowlist
+        and an operator-configured endpoint in `WFP_A2A_PEERS` (the peer
+        Gateway endpoint, defaulting an empty or `/` path to `/v1/a2a`);
+        an unlisted or unconfigured peer is `403 a2a-peer-not-allowed`.
+        A2A forwarding is gated by the
+        `features.a2a` chart value (`WFP_FEATURE_A2A`); disabled answers
+        `501 not-implemented`. A2A protocol version is pinned per release;
+        the JSON-RPC envelope passes through.
       operationId: postA2A
       security: [{ bearerAuth: [] }]
       responses:
         "200":
           description: Peer response.
+        "401":
+          $ref: "#/components/responses/LeaseInvalid"
         "403":
           $ref: "#/components/responses/EgressDenied"
         "429":
           $ref: "#/components/responses/BudgetOrPolicyProblem"
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+        "503":
+          $ref: "#/components/responses/OriginContextUnavailable"
   /.well-known/jwks.json:
     get:
       tags: [authn]
@@ -462,9 +497,9 @@ components:
     BudgetOrPolicyProblem:
       description: |
         Budget denial (`429 budget-exceeded` with scope/window/limit/
-        committed/reserved/resetAt details; cost breach is the 402-shaped
-        cost variant) or fail-closed unavailability (`429
-        budget-unavailable` / `429 policy-unavailable`).
+        committed/reserved/resetAt details; token caps enforce in v1 — the
+        402-shaped `cost-exceeded` variant is reserved) or fail-closed
+        unavailability (`429 budget-unavailable` / `429 policy-unavailable`).
       headers:
         Retry-After:
           description: Present on budget denials — the window `resetAt`.
@@ -474,7 +509,25 @@ components:
           schema:
             $ref: "#/components/schemas/Problem"
     EgressDenied:
-      description: Default-deny egress — non-allowlisted server (`mcp-not-allowed` / `tool-not-allowed`), SSRF range block or upstream failure (`mcp-unavailable`); the A2A refusals are `a2a-peer-not-allowed` / `a2a-loop-exceeded`.
+      description: Default-deny egress — non-allowlisted server (`mcp-not-allowed` / `tool-not-allowed`); the A2A refusals are `a2a-peer-not-allowed` / `a2a-loop-exceeded`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotImplemented:
+      description: Feature disabled by chart value (`501 not-implemented`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    MCPUnavailable:
+      description: MCP upstream unreachable, refused as an unsafe target, or upstream credential resolution failed (`502 mcp-unavailable`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    OriginContextUnavailable:
+      description: Origin-context signing or verification keys are not configured (`503 origin-context-unavailable`).
       content:
         application/problem+json:
           schema:
@@ -586,7 +639,7 @@ components:
           additionalProperties: true
           description: |
             Accepted for contract conformance (idempotency, labels); v0.x
-            does not interpret or forward it — `Idempotency-Key` dedup
-            lands with the durable store. Bodies are data — the
-            redaction hook applies to any recorded fragment (§7.4);
-            bodies are not recorded by default.
+            does not interpret or forward it. `Idempotency-Key` dedup is
+            active when the durable Postgres gateway store is wired. Bodies
+            are never recorded: usage records carry no body fields and no
+            body-capture path exists in v0.x (§7.4 reserved).

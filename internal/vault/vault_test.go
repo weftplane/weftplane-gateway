@@ -17,8 +17,8 @@ func TestEnvReaderResolvesAndDenies(t *testing.T) {
 	if k, err := r.Key(context.Background(), "ws", "azure-openai"); err != nil || k != "az-key" {
 		t.Errorf("azure-openai key = %q %v", k, err)
 	}
-	if _, err := r.Key(context.Background(), "ws", "openai"); !errors.Is(err, ErrUnavailable) {
-		t.Errorf("missing key must be ErrUnavailable, got %v", err)
+	if _, err := r.Key(context.Background(), "ws", "openai"); !errors.Is(err, ErrAbsent) || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("missing key must be ErrAbsent wrapping ErrUnavailable, got %v", err)
 	}
 }
 

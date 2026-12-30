@@ -2,21 +2,24 @@
 // (docs/design-gateway.md §5.1, §9).
 //
 // Ports: 8443 = agent/Studio token-auth listener (lease tokens, never
-// mTLS); 9443 = internal ConnectRPC over mTLS (policy pull from Gate,
-// lease refresh for the Operator, decision events to Core); 8081 = ops
-// (/healthz, /readyz, /metrics). AGENT_PORT, INTERNAL_PORT, OPS_PORT
+// mTLS); 9443 = internal mTLS listener (lease refresh for the Operator
+// plus teardown admin routes; policy pull dials Gate's 9443; decision
+// events to Core are reserved); 8081 = ops (/healthz, /readyz, /metrics).
+// AGENT_PORT, INTERNAL_PORT, OPS_PORT
 // override (OPS_PORT also via PORT, matching the sibling services).
 //
-// TLS: WFP_AGENT_TLS_CERT/_KEY terminate 8443 — set both for TLS,
-// neither for local plaintext (the process logs a warning).
-// WFP_INTERNAL_TLS_CERT/_KEY (+ _CLIENT_CA for mTLS) terminate 9443.
+// TLS: WFP_AGENT_TLS_CERT and WFP_AGENT_TLS_KEY terminate 8443 — set both
+// for TLS, neither for local plaintext (the process logs a warning).
+// WFP_INTERNAL_TLS_CERT, WFP_INTERNAL_TLS_KEY, and WFP_INTERNAL_CLIENT_CA
+// terminate 9443 (mTLS-only).
 //
 // Runtime posture: the agent surface is wired end-to-end with
 // deny-by-default lease authn (no resolver configured → 401 on every
 // request), so the deployment can run hot without serving
 // unauthenticated traffic. The JWKS resolver (8443) and the ConnectRPC
-// mTLS listener (9443) complete the surface; the Postgres
-// usage_outbox is live when WFP_PG_HOST is set.
+// mTLS listener (9443) complete the surface; Postgres-backed state
+// (usage_outbox, leases, idempotency, budget_counters) is live when
+// WFP_PG_HOST is set.
 package main
 
 import (
@@ -40,6 +43,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/weftplane/weftplane-gateway/internal/a2a"
+	"github.com/weftplane/weftplane-gateway/internal/a2apeers"
 	"github.com/weftplane/weftplane-gateway/internal/adapter"
 	"github.com/weftplane/weftplane-gateway/internal/budget"
 	"github.com/weftplane/weftplane-gateway/internal/exchange"
@@ -47,6 +52,7 @@ import (
 	"github.com/weftplane/weftplane-gateway/internal/leaseadmin"
 	"github.com/weftplane/weftplane-gateway/internal/leaseapi"
 	"github.com/weftplane/weftplane-gateway/internal/lens"
+	"github.com/weftplane/weftplane-gateway/internal/mcp"
 	"github.com/weftplane/weftplane-gateway/internal/metering"
 	"github.com/weftplane/weftplane-gateway/internal/metrics"
 	"github.com/weftplane/weftplane-gateway/internal/outbox"
@@ -115,7 +121,14 @@ func run(log *slog.Logger) error {
 		}
 		defer st.Close()
 		store, pgStore = st, st
-		go outboxMaintenance(ctx, st, log)
+	}
+	budgets := budget.NewEngine(budget.NoopStore{})
+	if pgStore != nil {
+		budgets = budget.NewEngine(pgStore)
+		if err := budgets.Sweep(ctx); err != nil {
+			log.Warn("budget reservation sweep failed", "err", err)
+		}
+		go outboxMaintenance(ctx, pgStore, log, budgets)
 	}
 	meter := metering.New(sink, metering.Options{Store: store, Log: log})
 	go meter.Start(ctx)
@@ -125,6 +138,7 @@ func run(log *slog.Logger) error {
 	// the Gate pull client when WFP_GATE_URL is wired; unset
 	// keeps the fail-closed stub — every lookup denies policy-unavailable.
 	var fetcher policy.Fetcher = stubFetcher{}
+	var probe policyProber
 	if url := os.Getenv("WFP_GATE_URL"); url != "" {
 		fc, err := policyrpclient.New(policyrpclient.Config{
 			URL:        url,
@@ -136,6 +150,7 @@ func run(log *slog.Logger) error {
 			return err
 		}
 		fetcher = fc
+		probe = fc
 		log.Info("gate policy pull enabled", "url", url)
 	}
 	polCache := policy.NewCache(fetcher)
@@ -175,6 +190,15 @@ func run(log *slog.Logger) error {
 		AzureAPIVersion: envOr("WFP_AZURE_API_VERSION", ""),
 	})
 
+	features := featureFlagsFromEnv()
+	peers, err := a2apeers.Parse(os.Getenv("WFP_A2A_PEERS"))
+	if err != nil {
+		return err
+	}
+	log.Info("feature flags",
+		"mcpProxy", features.mcpProxy, "a2a", features.a2a,
+		"directPath", features.directPath, "a2aPeers", len(os.Getenv("WFP_A2A_PEERS")) > 0)
+
 	agentAddr := ":" + envOr("AGENT_PORT", defaultAgentPort)
 	agentTLS, err := tlsConfigFromEnv("WFP_AGENT_TLS_CERT", "WFP_AGENT_TLS_KEY")
 	if err != nil {
@@ -182,7 +206,7 @@ func run(log *slog.Logger) error {
 	}
 	agent := &http.Server{
 		Addr:              agentAddr,
-		Handler:           agentServer(log, polCache, registry, meter, pgStore, auth, runs, ceiling),
+		Handler:           agentServer(log, polCache, registry, meter, pgStore, auth, runs, budgets, ceiling, features, peers),
 		ReadHeaderTimeout: 10 * time.Second,
 		TLSConfig:         agentTLS,
 	}
@@ -208,7 +232,7 @@ func run(log *slog.Logger) error {
 		go func() { errCh <- internalSrv.ListenAndServeTLS("", "") }()
 	}
 
-	opsSrv, err := opsServer(log, pgStore, meter, lensSink)
+	opsSrv, err := opsServer(log, pgStore, meter, lensSink, registry, probe, budgets)
 	if err != nil {
 		return err
 	}
@@ -246,13 +270,19 @@ type budgetCeiling struct {
 // bundle is nil (deny-by-default): every request gets 401
 // lease-invalid and the JWKS/exchange endpoints stay not-implemented —
 // no anonymous pass-through.
-func agentServer(log *slog.Logger, polCache *policy.Cache, registry *adapter.Registry, meter *metering.Emitter, pg *outbox.Store, auth *leaseAuth, runs *budget.RunBudgets, ceiling budgetCeiling) http.Handler {
+func agentServer(log *slog.Logger, polCache *policy.Cache, registry *adapter.Registry, meter *metering.Emitter, pg *outbox.Store, auth *leaseAuth, runs *budget.RunBudgets, budgets *budget.Engine, ceiling budgetCeiling, features featureFlags, peers server.A2AResolver) http.Handler {
+	keys := vault.NewCachedReader(vault.EnvReader{})
+	ssrfClient := &http.Client{Transport: ssrf.Transport(nil)}
+	plainClient := &http.Client{}
 	rt := router.New(router.Deps{
-		Registry: registry,
-		Policies: polCache,
-		Budgets:  budget.NewEngine(budget.NoopStore{}),
-		Keys:     vault.NewCachedReader(vault.EnvReader{}),
-		Meter:    meter,
+		Registry:                      registry,
+		Policies:                      polCache,
+		Budgets:                       budgets,
+		Keys:                          keys,
+		Meter:                         meter,
+		Concurrency:                   router.NewConcurrencyGuard(),
+		DefaultConcurrentReleaseCap:   envInt("WFP_CONCURRENT_PER_RELEASE", 0),
+		DefaultConcurrentWorkspaceCap: envInt("WFP_CONCURRENT_PER_WORKSPACE", 0),
 	})
 	cfg := server.Config{
 		Router:                  rt,
@@ -260,6 +290,35 @@ func agentServer(log *slog.Logger, polCache *policy.Cache, registry *adapter.Reg
 		Runs:                    runs,
 		BudgetCeilingTokens:     ceiling.tokens,
 		BudgetCeilingCostMicros: ceiling.costMicros,
+	}
+	if features.mcpProxy {
+		cfg.MCP = mcp.New(mcp.Deps{
+			Policies:    polCache,
+			Keys:        keys,
+			Meter:       meter,
+			SSRFClient:  ssrfClient,
+			PlainClient: plainClient,
+		})
+	}
+	if features.a2a {
+		var lr server.LeaseResolver
+		var origins *lease.OriginCodec
+		if auth != nil {
+			lr = auth.resolver
+			if len(auth.signers) > 0 {
+				origins = &lease.OriginCodec{Signer: auth.signers[0], Keys: lease.VerifyKeys(auth.signers)}
+			}
+		}
+		cfg.A2A = a2a.New(a2a.Deps{
+			Policies:    polCache,
+			Validator:   originValidator{resolver: lr},
+			Budgets:     budgets,
+			SSRFClient:  ssrfClient,
+			PlainClient: plainClient,
+			Meter:       meter,
+			Origins:     origins,
+		})
+		cfg.A2APeers = peers
 	}
 	// A nil *outbox.Store must stay OUT of the interface — a typed-nil
 	// would defeat the server's nil check and panic on the keyed path.
@@ -277,6 +336,48 @@ func agentServer(log *slog.Logger, polCache *policy.Cache, registry *adapter.Reg
 	return server.New(cfg)
 }
 
+// featureFlags are the runtime feature flags (§9): mcpProxy and a2a gate
+// the egress proxies; directPath is read for observability only — the
+// gateway never proxies routing.mode=direct documents (Gate/Operator own
+// direct-path rendering).
+type featureFlags struct {
+	mcpProxy   bool
+	a2a        bool
+	directPath bool
+}
+
+func featureFlagsFromEnv() featureFlags {
+	return featureFlags{
+		mcpProxy:   envBool("WFP_FEATURE_MCP_PROXY", true),
+		a2a:        envBool("WFP_FEATURE_A2A", true),
+		directPath: envBool("WFP_FEATURE_DIRECT_PATH", true),
+	}
+}
+
+// originValidator anchors A2A origins with the same lease resolver as
+// the agent surface; no resolver fails closed.
+type originValidator struct {
+	resolver server.LeaseResolver
+}
+
+func (v originValidator) ValidateOrigin(ctx context.Context, token string) (*a2a.Origin, error) {
+	if v.resolver == nil {
+		return nil, errors.New("no lease resolver configured")
+	}
+	l, err := v.resolver.Resolve(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	return &a2a.Origin{
+		ReleaseRef:    l.ReleaseRef,
+		ReleaseDigest: l.ReleaseDigest,
+		Release:       l.Release,
+		WorkspaceID:   l.WorkspaceID,
+		ProjectID:     l.ProjectID,
+		LeaseID:       l.LeaseID,
+	}, nil
+}
+
 // leaseAuth is the authn bundle: one keyset, several consumers —
 // the 8443 resolver, the published JWKS, the session-lease exchanger,
 // and the 9443 service's signers — plus the shared durable store and
@@ -284,7 +385,7 @@ func agentServer(log *slog.Logger, polCache *policy.Cache, registry *adapter.Reg
 type leaseAuth struct {
 	signers  []*lease.Signer
 	store    *lease.Store
-	resolver *resolver.Resolver
+	resolver server.LeaseResolver
 	jwks     json.RawMessage
 	exch     *exchange.Service
 	rest     *rest.Config
@@ -444,7 +545,7 @@ func internalTLSConfig() (*tls.Config, error) {
 	certFile, keyFile := os.Getenv("WFP_INTERNAL_TLS_CERT"), os.Getenv("WFP_INTERNAL_TLS_KEY")
 	caFile := os.Getenv("WFP_INTERNAL_CLIENT_CA")
 	if certFile == "" || keyFile == "" || caFile == "" {
-		return nil, errors.New("WFP_INTERNAL_TLS_CERT/_KEY/_CLIENT_CA must all be set (9443 is mTLS-only)")
+		return nil, errors.New("WFP_INTERNAL_TLS_CERT, WFP_INTERNAL_TLS_KEY, and WFP_INTERNAL_CLIENT_CA must all be set (9443 is mTLS-only)")
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -499,8 +600,9 @@ func openOutbox(ctx context.Context, log *slog.Logger) (*outbox.Store, error) {
 
 // outboxMaintenance runs the retention + partition sweep (design:
 // rows are purged once flushed and acknowledged, default 24 h; monthly
-// partitions must exist before the month rolls over).
-func outboxMaintenance(ctx context.Context, st *outbox.Store, log *slog.Logger) {
+// partitions must exist before the month rolls over) and reclaims
+// expired budget reservations.
+func outboxMaintenance(ctx context.Context, st *outbox.Store, log *slog.Logger, budgets *budget.Engine) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -510,6 +612,9 @@ func outboxMaintenance(ctx context.Context, st *outbox.Store, log *slog.Logger) 
 		case <-t.C:
 			if err := st.EnsurePartitions(ctx, time.Now()); err != nil {
 				log.Warn("usage outbox partition sweep failed", "err", err)
+			}
+			if err := budgets.Sweep(ctx); err != nil {
+				log.Warn("budget reservation sweep failed", "err", err)
 			}
 			n, err := st.Purge(ctx, time.Now().Add(-24*time.Hour))
 			if err != nil {
@@ -540,22 +645,40 @@ func baseURLs() map[string]string {
 	return out
 }
 
-func opsServer(log *slog.Logger, pg *outbox.Store, meter *metering.Emitter, lensSink *lens.Sink) (*http.Server, error) {
-	opsAddr := ":" + envOr("OPS_PORT", envOr("PORT", defaultOpsPort))
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		// Process up, adapters compiled in. With the durable outbox live,
-		// readiness pings the store: a gateway that cannot persist usage
-		// records must leave rotation (fail-closed posture).
-		if pg != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			if err := pg.Ping(ctx); err != nil {
-				log.Warn("readyz: usage outbox store unreachable", "err", err)
+// policyProber verifies the policy-pull path is reachable and authorized.
+type policyProber interface {
+	Probe(ctx context.Context) error
+}
+
+// outboxPinger is the readiness seam for the durable gateway schema.
+type outboxPinger interface {
+	Ping(ctx context.Context) error
+}
+
+// readyzHandler reports readiness: at least one adapter compiled in,
+// plus — when wired — the Gate policy-pull probe and the Postgres
+// gateway-schema ping. A failing dependency fails closed (503).
+func readyzHandler(log *slog.Logger, registry *adapter.Registry, pinger outboxPinger, probe policyProber) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if registry == nil || len(registry.Providers()) == 0 {
+			log.Warn("readyz: no adapters registered")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("no adapters compiled in"))
+			return
+		}
+		if probe != nil {
+			if err := probe.Probe(ctx); err != nil {
+				log.Warn("readyz: policy pull unreachable", "err", err)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("policy pull unreachable"))
+				return
+			}
+		}
+		if pinger != nil {
+			if err := pinger.Ping(ctx); err != nil {
+				log.Warn("readyz: gateway schema store unreachable", "err", err)
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte("outbox unreachable"))
 				return
@@ -563,17 +686,41 @@ func opsServer(log *slog.Logger, pg *outbox.Store, meter *metering.Emitter, lens
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	}
+}
+
+func opsServer(log *slog.Logger, pg *outbox.Store, meter *metering.Emitter, lensSink *lens.Sink, registry *adapter.Registry, probe policyProber, budgets *budget.Engine) (*http.Server, error) {
+	opsAddr := ":" + envOr("OPS_PORT", envOr("PORT", defaultOpsPort))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
 	})
+	var pinger outboxPinger
+	if pg != nil {
+		pinger = pg
+	}
+	mux.HandleFunc("GET /readyz", readyzHandler(log, registry, pinger, probe))
 	// §9 ops surface: the emitter counters plus, when wired, the durable
-	// outbox backlog and Lens reject count. The backlog gauge reports the
-	// last good scrape value if the count query fails mid-outage — a
-	// scrape-time DB error must not fabricate a healthy zero.
+	// outbox backlog, Lens reject count, and budget counters. The backlog
+	// gauge reports the last good scrape value if the count query fails
+	// mid-outage — a scrape-time DB error must not fabricate a healthy zero.
 	var sources metrics.Sources
 	sources.FlushErrs = meter.FlushErrs
 	sources.EmitErrs = meter.EmitErrs
 	sources.Scrubbed = meter.Scrubbed
 	if lensSink != nil {
 		sources.Rejected = lensSink.Rejected
+	}
+	if budgets != nil {
+		sources.BudgetReservations = budgets.AcceptedReservations
+		sources.BudgetDegraded = budgets.DegradedReservations
+		sources.BudgetDeniedExceeded = budgets.DeniedExceeded
+		sources.BudgetDeniedUnavailable = budgets.DeniedUnavailable
+		sources.BudgetDeniedRateLimited = budgets.DeniedRateLimited
+		sources.BudgetPersistReserveErrs = budgets.PersistReserveErrors
+		sources.BudgetPersistReconcileErrs = budgets.PersistReconcileErrors
+		sources.BudgetPersistReleaseErrs = budgets.PersistReleaseErrors
 	}
 	if pg != nil {
 		var lastBacklog atomic.Int64 // scrapes run concurrently
@@ -630,6 +777,16 @@ func envList(key string) []string {
 		}
 	}
 	return out
+}
+
+// envBool parses a boolean env; unset or unparsable takes the fallback.
+func envBool(key string, fallback bool) bool {
+	if v := os.Getenv(key); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return fallback
 }
 
 // envInt parses an integer env; unset or unparsable takes the fallback.

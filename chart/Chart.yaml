@@ -2,7 +2,7 @@ apiVersion: v2
 name: weftplane-gateway
 description: Weftplane Gateway — the agent data path
 type: application
-version: 1.0.1
-appVersion: "1.0.1"
+version: 1.0.2
+appVersion: "1.0.2"
 home: https://github.com/weftplane/weftplane-gateway
 license: Apache-2.0

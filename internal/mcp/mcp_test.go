@@ -12,6 +12,7 @@ import (
 
 	"github.com/weftplane/weftplane-gateway/internal/metering"
 	"github.com/weftplane/weftplane-gateway/internal/policy"
+	"github.com/weftplane/weftplane-gateway/internal/vault"
 )
 
 type staticKeys struct{ keys map[string]string }
@@ -20,8 +21,12 @@ func (s staticKeys) Key(_ context.Context, ws, provider string) (string, error) 
 	if k, ok := s.keys[ws+"/"+provider]; ok {
 		return k, nil
 	}
-	return "", errors.New("absent")
+	return "", vault.ErrAbsent
 }
+
+type failingKeys struct{ err error }
+
+func (f failingKeys) Key(context.Context, string, string) (string, error) { return "", f.err }
 
 type memSink struct {
 	recs []metering.Record
@@ -37,12 +42,15 @@ type harness struct {
 	met      *metering.Emitter
 	sink     *memSink
 	upstream *httptest.Server
+	hits     *atomic.Int32
 	digest   string
 }
 
 func newHarness(t *testing.T, tools map[string][]string, extraTargets ...policy.MCPTarget) *harness {
 	t.Helper()
+	hits := &atomic.Int32{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("X-Upstream-Path", r.URL.Path)
 		w.Header().Set("X-Upstream-Auth", r.Header.Get("Authorization"))
@@ -70,7 +78,7 @@ func newHarness(t *testing.T, tools map[string][]string, extraTargets ...policy.
 		Keys:     staticKeys{keys: map[string]string{"ws/mcp-srv": "up-key"}},
 		Meter:    met,
 	})
-	return &harness{proxy: proxy, met: met, sink: sink, upstream: upstream, digest: "sha256:rel"}
+	return &harness{proxy: proxy, met: met, sink: sink, upstream: upstream, hits: hits, digest: "sha256:rel"}
 }
 
 func (h *harness) req() *Request {
@@ -157,6 +165,41 @@ func TestUpstreamCredentialInjected(t *testing.T) {
 	defer resp.Body.Close()
 	if got := resp.Header.Get("X-Upstream-Auth"); got != "Bearer up-key" {
 		t.Errorf("upstream auth = %q, want gateway-resolved credential", got)
+	}
+}
+
+func TestAbsentCredentialAllowsUnauthenticatedUpstream(t *testing.T) {
+	h := newHarness(t, nil)
+	h.proxy.deps.Keys = staticKeys{keys: map[string]string{}}
+	resp, err := h.proxy.Do(context.Background(), h.req())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("X-Upstream-Auth"); got != "" {
+		t.Errorf("upstream auth = %q, want empty for absent credential", got)
+	}
+}
+
+func TestCredentialResolutionFailureIsUpstreamUnavailable(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"transient", errors.New("secret store timeout")},
+		{"unavailable", vault.ErrUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.proxy.deps.Keys = failingKeys{err: tc.err}
+			if _, err := h.proxy.Do(context.Background(), h.req()); !errors.Is(err, ErrUpstream) {
+				t.Fatalf("credential failure = %v, want ErrUpstream", err)
+			}
+			if h.hits.Load() != 0 {
+				t.Errorf("upstream dialed %d times after credential failure", h.hits.Load())
+			}
+		})
 	}
 }
 

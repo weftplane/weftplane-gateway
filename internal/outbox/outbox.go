@@ -76,6 +76,16 @@ func (s *Store) Close() { s.Pool.Close() }
 // Ping verifies reachability (readyz).
 func (s *Store) Ping(ctx context.Context) error { return s.Pool.Ping(ctx) }
 
+// schemaRace reports errors that concurrent idempotent DDL can raise
+// (duplicate catalog rows → 23505; duplicate partition table → 42P07).
+func schemaRace(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "23505" || pgErr.Code == "42P07"
+}
+
 // Migrate applies embedded migrations in filename order, expand-only.
 // Applied files are recorded in gateway.schema_migrations; the DDL is
 // idempotent so an apply-crash before the record write re-runs
@@ -87,8 +97,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		// inside the multi-statement bootstrap (duplicate pg_namespace/
 		// pg_type rows → 23505), rolling the whole batch back. Every
 		// statement is idempotent, so one retry resolves it.
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		if !schemaRace(err) {
 			return fmt.Errorf("outbox: bootstrap: %w", err)
 		}
 		if _, err := s.Pool.Exec(ctx, bootstrap); err != nil {
@@ -115,11 +124,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("outbox: read %s: %w", name, err)
 		}
 		if _, err := s.Pool.Exec(ctx, string(sql)); err != nil {
-			var pgErr *pgconn.PgError
 			// Concurrent applies race inside CREATE TABLE IF NOT EXISTS
-			// itself (duplicate pg_type rows → 23505) — the DDL is
-			// idempotent, so one retry resolves it, mirroring bootstrap.
-			if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			// itself (duplicate pg_type rows → 23505) and in partition
+			// DDL (duplicate table → 42P07) — the DDL is idempotent, so
+			// one retry resolves it, mirroring bootstrap/EnsurePartitions.
+			if !schemaRace(err) {
 				return fmt.Errorf("outbox: apply %s: %w", name, err)
 			}
 			if _, err := s.Pool.Exec(ctx, string(sql)); err != nil {
@@ -148,18 +157,23 @@ func (s *Store) EnsurePartitions(ctx context.Context, now time.Time) error {
 	for i := 0; i < 2; i++ {
 		start := time.Date(now.Year(), now.Month()+time.Month(i), 1, 0, 0, 0, 0, time.UTC)
 		end := start.AddDate(0, 1, 0)
-		name := fmt.Sprintf("gateway.usage_outbox_p_%04d%02d", start.Year(), int(start.Month()))
-		ddl := fmt.Sprintf(
-			`create table if not exists %s partition of gateway.usage_outbox for values from ('%s') to ('%s')`,
-			name, start.Format(time.RFC3339), end.Format(time.RFC3339))
-		if _, err := s.Pool.Exec(ctx, ddl); err != nil {
-			// A replica race can lose the IF NOT EXISTS check; the
-			// winner's table satisfies the loser.
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "42P07" {
-				continue
+		for _, tbl := range []struct{ table, prefix string }{
+			{"gateway.usage_outbox", "gateway.usage_outbox_p_"},
+			{"gateway.budget_counters", "gateway.budget_counters_p_"},
+		} {
+			name := fmt.Sprintf("%s%04d%02d", tbl.prefix, start.Year(), int(start.Month()))
+			ddl := fmt.Sprintf(
+				`create table if not exists %s partition of %s for values from ('%s') to ('%s')`,
+				name, tbl.table, start.Format(time.RFC3339), end.Format(time.RFC3339))
+			if _, err := s.Pool.Exec(ctx, ddl); err != nil {
+				// A replica race can lose the IF NOT EXISTS check; the
+				// winner's table satisfies the loser.
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "42P07" {
+					continue
+				}
+				return fmt.Errorf("outbox: partition %s: %w", name, err)
 			}
-			return fmt.Errorf("outbox: partition %s: %w", name, err)
 		}
 	}
 	return nil

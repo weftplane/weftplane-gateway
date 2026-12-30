@@ -133,6 +133,9 @@ type Deps struct {
 	Prices      PriceSource
 	Decisions   DecisionSink
 	Concurrency *ConcurrencyGuard
+	// Concurrency cap defaults (§7.5; zero takes DefaultConcurrentPer*).
+	DefaultConcurrentReleaseCap   int
+	DefaultConcurrentWorkspaceCap int
 }
 
 // PriceSource resolves the cost-basis table for a model (§5.5; absent
@@ -192,12 +195,15 @@ func (r *Router) Route(ctx context.Context, req *Request, sink ChunkSink) (*Resu
 	}
 
 	if r.deps.Concurrency != nil {
-		done, err := r.deps.Concurrency.Acquire(
-			req.ReleaseRef, req.WorkspaceID,
-			orDefault(req.ConcurrencyReleaseCap, DefaultConcurrentPerRelease),
-			orDefault(req.ConcurrencyWorkspaceCap, DefaultConcurrentPerWorkspace),
-		)
+		releaseCap := orDefault(req.ConcurrencyReleaseCap,
+			orDefault(r.deps.DefaultConcurrentReleaseCap, DefaultConcurrentPerRelease))
+		workspaceCap := orDefault(req.ConcurrencyWorkspaceCap,
+			orDefault(r.deps.DefaultConcurrentWorkspaceCap, DefaultConcurrentPerWorkspace))
+		done, err := r.deps.Concurrency.Acquire(req.ReleaseRef, req.WorkspaceID, releaseCap, workspaceCap)
 		if err != nil {
+			if r.deps.Budgets != nil {
+				r.deps.Budgets.RecordRateLimited()
+			}
 			r.decide(ctx, req, "denied", "rate-limited", nil)
 			return nil, ErrRateLimited
 		}

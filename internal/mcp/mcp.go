@@ -121,7 +121,11 @@ func (p *Proxy) Do(ctx context.Context, r *Request) (*http.Response, error) {
 	}
 	// Hop-by-hop identity: the upstream sees the Gateway, not the caller.
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if cred := p.credential(ctx, r); cred != "" {
+	cred, err := p.credential(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if cred != "" {
 		req.Header.Set("Authorization", "Bearer "+cred)
 	}
 
@@ -184,15 +188,18 @@ func (p *Proxy) checkToolAllowlist(ctx context.Context, r *Request) error {
 // sole reader; labeled per workspace). Absent credentials are fine — the
 // upstream may be unauthenticated — but resolution failures other than
 // "absent" fail closed.
-func (p *Proxy) credential(ctx context.Context, r *Request) string {
+func (p *Proxy) credential(ctx context.Context, r *Request) (string, error) {
 	if p.deps.Keys == nil {
-		return ""
+		return "", nil
 	}
 	cred, err := p.deps.Keys.Key(ctx, r.Workspace, "mcp-"+r.Name)
 	if err != nil {
-		return ""
+		if errors.Is(err, vault.ErrAbsent) {
+			return "", nil
+		}
+		return "", fmt.Errorf("%w: credential resolution failed", ErrUpstream)
 	}
-	return cred
+	return cred, nil
 }
 
 // emit writes the class=mcp attribution record (§5.5). MCP calls carry

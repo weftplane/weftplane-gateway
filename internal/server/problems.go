@@ -151,6 +151,11 @@ func (s *Server) a2aProblem(w http.ResponseWriter, err error) {
 	case errors.Is(err, a2a.ErrBudgetUnavailable):
 		w.Header().Set("Retry-After", "5")
 		writeProblem(w, http.StatusTooManyRequests, "budget-unavailable", "Budget unavailable", err.Error())
+	case errors.Is(err, a2a.ErrPolicyUnavailable):
+		w.Header().Set("Retry-After", "5")
+		writeProblem(w, http.StatusTooManyRequests, "policy-unavailable", "Policy unavailable", "the origin release policy could not be resolved")
+	case errors.Is(err, a2a.ErrOriginUnavailable):
+		writeProblem(w, http.StatusServiceUnavailable, "origin-context-unavailable", "Origin context unavailable", "A2A origin context is not configured")
 	case errors.Is(err, a2a.ErrPeerDenied):
 		writeProblem(w, http.StatusForbidden, "a2a-peer-not-allowed", "A2A peer not allowlisted", err.Error())
 	case errors.Is(err, a2a.ErrLoopExceeded):

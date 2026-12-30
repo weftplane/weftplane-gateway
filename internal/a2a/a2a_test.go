@@ -3,6 +3,11 @@ package a2a
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math"
@@ -12,6 +17,7 @@ import (
 	"time"
 
 	"github.com/weftplane/weftplane-gateway/internal/budget"
+	"github.com/weftplane/weftplane-gateway/internal/lease"
 	"github.com/weftplane/weftplane-gateway/internal/metering"
 	"github.com/weftplane/weftplane-gateway/internal/policy"
 )
@@ -51,8 +57,34 @@ type harness struct {
 	sink     *memSink
 	budgets  *budget.Engine
 	peer     *httptest.Server
+	codec    *lease.OriginCodec
 	hits     int
 	lastHops string
+	lastReq  *http.Request
+}
+
+func testOriginCodec(t *testing.T) *lease.OriginCodec {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalECPrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signers, err := lease.LoadKeys(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &lease.OriginCodec{Signer: signers[0], Keys: lease.VerifyKeys(signers)}
+}
+
+func testOrigin() *Origin {
+	return &Origin{
+		ReleaseRef: "c/ns/origin", ReleaseDigest: originDigest, WorkspaceID: "ws", ProjectID: "pj", LeaseID: "l1",
+		Release: metering.ReleaseRef{Cluster: "c", Namespace: "ns", Name: "origin", Digest: originDigest},
+	}
 }
 
 func newHarness(t *testing.T, usageHeaders bool) *harness {
@@ -61,6 +93,7 @@ func newHarness(t *testing.T, usageHeaders bool) *harness {
 	h.peer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.hits++
 		h.lastHops = r.Header.Get(HopHeader)
+		h.lastReq = r.Clone(r.Context())
 		if usageHeaders {
 			w.Header().Set(UsageInHeader, "100")
 			w.Header().Set(UsageOutHeader, "50")
@@ -74,12 +107,14 @@ func newHarness(t *testing.T, usageHeaders bool) *harness {
 	}))
 	met := metering.New(h.sink, metering.Options{BatchSize: 1})
 	bud := budget.NewEngine(budget.NoopStore{})
+	h.codec = testOriginCodec(t)
 	h.proxy = New(Deps{
 		Policies:    pol,
-		Validator:   &fakeValidator{origin: &Origin{ReleaseDigest: originDigest, WorkspaceID: "ws", LeaseID: "l1", Release: metering.ReleaseRef{Cluster: "c", Namespace: "ns", Name: "origin", Digest: originDigest}}},
+		Validator:   &fakeValidator{origin: testOrigin()},
 		Budgets:     bud,
 		PlainClient: h.peer.Client(),
 		Meter:       met,
+		Origins:     h.codec,
 	})
 	h.met = met
 	h.budgets = bud
@@ -95,6 +130,138 @@ func fwd(target string, inCluster bool) *Forward {
 		Scopes:      []budget.ScopeCap{{Scope: "release/c/ns/origin", Window: budget.WindowRun, Cap: 1_000_000}},
 		TargetURL:   target, TargetInCluster: inCluster,
 		Body: []byte(`{"task":"go"}`),
+	}
+}
+
+func TestForwardCarriesPeerCredentialAndSignedOriginContext(t *testing.T) {
+	h := newHarness(t, false)
+	if _, _, err := h.proxy.Forward(context.Background(), fwd(h.peer.URL, true)); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.lastReq.Header.Get("Authorization"); got != "Bearer lease-token" {
+		t.Errorf("peer Authorization = %q, want forwarded origin lease", got)
+	}
+	if got := h.lastReq.Header.Get(OriginDigestHeader); got != originDigest {
+		t.Errorf("origin digest header = %q", got)
+	}
+	if got := h.lastReq.Header.Get(OriginLeaseHeader); got != "l1" {
+		t.Errorf("origin lease header = %q", got)
+	}
+	if got := h.lastReq.Header.Get(PeerWorkspaceHeader); got != "ws" {
+		t.Errorf("peer workspace header = %q, want ws", got)
+	}
+	if got := h.lastReq.Header.Get(PeerReleaseHeader); got != "peer-rel" {
+		t.Errorf("peer release header = %q, want peer-rel", got)
+	}
+	if got := h.lastReq.Header.Get(PeerDigestHeader); got != "sha256:peer" {
+		t.Errorf("peer digest header = %q, want sha256:peer", got)
+	}
+	raw := h.lastReq.Header.Get(OriginContextHeader)
+	if raw == "" {
+		t.Fatal("signed origin context missing")
+	}
+	claims, err := h.codec.Verify(raw)
+	if err != nil {
+		t.Fatalf("verify forwarded context: %v", err)
+	}
+	if claims.OriginLeaseID != "l1" || claims.ReleaseDigest != originDigest || claims.Hops != 1 {
+		t.Errorf("forwarded claims = %+v", claims)
+	}
+}
+
+func TestInboundOriginContextMustMatchLeaseAndHops(t *testing.T) {
+	h := newHarness(t, false)
+	ctxToken, err := h.codec.Mint(lease.OriginClaims{
+		OriginLeaseID: "l1", ReleaseRef: "c/ns/origin", ReleaseDigest: originDigest,
+		WorkspaceID: "ws", ProjectID: "pj", Hops: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := fwd(h.peer.URL, true)
+	f.OriginContext = ctxToken
+	f.Hops = 1
+	if _, _, err := h.proxy.Forward(context.Background(), f); err != nil {
+		t.Fatalf("valid inbound context: %v", err)
+	}
+	if h.lastHops != "2" {
+		t.Errorf("rewritten hop = %q, want 2", h.lastHops)
+	}
+
+	f = fwd(h.peer.URL, true)
+	f.OriginContext = ctxToken
+	f.Hops = 0
+	if _, _, err := h.proxy.Forward(context.Background(), f); !errors.Is(err, ErrOriginInvalid) {
+		t.Errorf("hop mismatch = %v, want ErrOriginInvalid", err)
+	}
+
+	other, err := h.codec.Mint(lease.OriginClaims{
+		OriginLeaseID: "l2", ReleaseRef: "c/ns/origin", ReleaseDigest: originDigest,
+		WorkspaceID: "ws", ProjectID: "pj", Hops: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f = fwd(h.peer.URL, true)
+	f.OriginContext = other
+	f.Hops = 1
+	if _, _, err := h.proxy.Forward(context.Background(), f); !errors.Is(err, ErrOriginInvalid) {
+		t.Errorf("origin mismatch = %v, want ErrOriginInvalid", err)
+	}
+
+	rogue := testOriginCodec(t)
+	tampered, err := rogue.Mint(lease.OriginClaims{
+		OriginLeaseID: "l1", ReleaseRef: "c/ns/origin", ReleaseDigest: originDigest,
+		WorkspaceID: "ws", ProjectID: "pj", Hops: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f = fwd(h.peer.URL, true)
+	f.OriginContext = tampered
+	f.Hops = 1
+	if _, _, err := h.proxy.Forward(context.Background(), f); !errors.Is(err, ErrOriginInvalid) {
+		t.Errorf("rogue signature = %v, want ErrOriginInvalid", err)
+	}
+}
+
+func TestPolicyPullFailureIsDistinct(t *testing.T) {
+	h := newHarness(t, false)
+	pol := policy.NewCache(policy.FetcherFunc(func(_ context.Context, _ string) (*policy.Document, error) {
+		return nil, errors.New("gate down")
+	}))
+	h.proxy.deps.Policies = pol
+	_, _, err := h.proxy.Forward(context.Background(), fwd(h.peer.URL, true))
+	if !errors.Is(err, ErrPolicyUnavailable) {
+		t.Fatalf("policy failure = %v, want ErrPolicyUnavailable", err)
+	}
+	if errors.Is(err, ErrPeerDenied) {
+		t.Error("policy failure must not map to peer denial")
+	}
+	if h.hits != 0 {
+		t.Errorf("peer dialed on policy failure: %d", h.hits)
+	}
+}
+
+func TestOriginBudgetScopesAssembleFromPolicy(t *testing.T) {
+	h := newHarness(t, true)
+	doc := originDoc()
+	doc.Budget = policy.Budget{PerRunMaxTokens: 1_000_000, PerDayTokens: 5_000_000}
+	h.proxy.deps.Policies = policy.NewCache(policy.FetcherFunc(func(_ context.Context, _ string) (*policy.Document, error) {
+		return doc, nil
+	}))
+	f := fwd(h.peer.URL, true)
+	f.Scopes = nil
+	if _, _, err := h.proxy.Forward(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	committed, reserved := h.budgets.Snapshot("release/c/ns/origin", budget.WindowRun, time.Now())
+	if committed != 150 || reserved != 0 {
+		t.Errorf("policy-assembled run scope committed=%d reserved=%d, want 150/0", committed, reserved)
+	}
+	_, dayReserved := h.budgets.Snapshot("release/c/ns/origin", budget.WindowDay, time.Now())
+	if dayReserved != 0 {
+		t.Errorf("day reserved = %d, want 0", dayReserved)
 	}
 }
 

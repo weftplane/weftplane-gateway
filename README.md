@@ -1,12 +1,32 @@
 # weftplane-gateway
 
+[![CI](https://github.com/weftplane/weftplane-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/weftplane/weftplane-gateway/actions/workflows/ci.yml)
+[![Release](https://github.com/weftplane/weftplane-gateway/actions/workflows/release.yml/badge.svg)](https://github.com/weftplane/weftplane-gateway/actions/workflows/release.yml)
+[![License](https://img.shields.io/github/license/weftplane/weftplane-gateway)](LICENSE)
+
 The agent data path of the [Weftplane](https://github.com/weftplane/weftplane)
-platform: model routing across multiple providers, the MCP gateway contract,
-the A2A endpoint, token budget enforcement, lease-based authentication, and
-the metering attribution feed Lens ingests
-([docs/design-gateway.md](docs/design-gateway.md)).
+platform: lease-authenticated model routing across providers, policy-gated
+MCP and A2A proxying, token budgets with Postgres-backed durable counters
+(plus a per-run cost-cap registry), and a redacted usage.v1 attribution feed
+for Lens.
+
+**Docs:** [Design](docs/design-gateway.md) ·
+[API (OpenAPI)](api/openapi.yaml) ·
+[Helm chart and values](chart/README.md) ·
+[Changelog](CHANGELOG.md)
 
 Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
+
+## Install (pinned chart)
+
+```sh
+helm install weftplane-gateway oci://ghcr.io/weftplane/weftplane-gateway --version 1.0.2
+```
+
+The chart defaults to image tag `v1.0.2` (chart `appVersion`) and
+`replicaCount: 2` with an `autoscaling/v2` HPA (CPU target 70%, 2–10 replicas).
+See [chart/README.md](chart/README.md) for the required TLS/lease-key
+values and the full values reference.
 
 ## Capabilities
 
@@ -24,18 +44,42 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
   staleness bound and negative caching; stale or missing policy fails closed
   (`policy-unavailable`).
 - **Budgets** (`internal/budget`) — reservation/reconcile across
-  release/project/workspace scopes, cost ceilings, fail-closed staleness,
-  reservation expiry sweep, and a per-run budget registry for studio runs
-  (`POST /v1/budgets/register`, clamped by the deployment ceiling). Run-lease
-  requests resolve their budget scopes from the registered run budget;
-  unknown or closed runs fail closed.
-- **MCP proxy** (`internal/mcp`) — default-deny route pin and per-tool
-  allowlists, SSRF range checks with wholesale refusal of mixed-resolution
-  answers and per-connection IP pinning, and https-only non-in-cluster
-  upstreams.
-- **A2A endpoint** (`internal/a2a`) — default-deny peer allowlist,
-  lease-anchored origin validation, hop guard (`X-WFP-Hops`, `maxHops`
-  default 2), and origin-budget attribution.
+  release/project/workspace scopes, fail-closed staleness, and reservation
+  expiry sweep. With Postgres (`WFP_PG_HOST`), counters
+  persist durably in `gateway.budget_counters`: cold and stale counters load
+  durable truth (load failure fails closed), reserve/reconcile/release write
+  through, and the expired-hold sweep runs at startup and hourly from outbox
+  maintenance. Without Postgres, budget state is in-memory only. A per-run
+  budget registry serves studio runs (`POST /v1/budgets/register`, clamped by
+  the deployment ceiling); unknown or closed runs fail closed. Budget counters
+  (accepted reservations, degraded reservations, denials by reason, durable
+  persist errors) are exported on `/metrics`.
+- **MCP proxy** (`internal/mcp`) — wired into the agent server behind
+  `WFP_FEATURE_MCP_PROXY` (default on; `false` answers 501). The route is
+  pinned from the compiled policy's `mcpEgress` allowlist (default deny) with
+  per-tool allowlists, SSRF range checks with wholesale refusal of
+  mixed-resolution answers and per-connection IP pinning, and https-only
+  non-in-cluster upstreams. Upstream credentials resolve from the vault
+  reader; an explicitly absent credential leaves the upstream
+  unauthenticated, while other resolution failures fail closed with 502
+  `mcp-unavailable` before dialing.
+- **A2A endpoint** (`internal/a2a`) — wired behind `WFP_FEATURE_A2A` (default
+  on; `false` answers 501). Default-deny peer allowlist from compiled policy
+  plus the static `WFP_A2A_PEERS` registry (`a2aPeers` chart value) that
+  resolves an allowlisted `(workspace, release, digest)` peer to its
+  `/v1/a2a` endpoint (an empty or `/` path is normalized to `/v1/a2a`);
+  unlisted or unconfigured peers fail closed with 403 `a2a-peer-not-allowed`.
+  Lease-anchored validation uses a signed origin context
+  (`X-WFP-Origin-Context`, ES256 `wfp-origin+jwt`, 2 min TTL), origin headers
+  (`X-WFP-Origin-Digest`/`-Lease`), and hop guard (`X-WFP-Hops`, `maxHops`
+  default 2); outbound hops forward the origin lease bearer token in
+  `Authorization`, the target peer identity headers
+  (`X-WFP-Peer-Workspace`/`-Release`/`-Digest`, re-resolved by each
+  receiving Gateway against its own registry), and a freshly minted context
+  so peers sharing the platform keyset and lease registry can validate the
+  chain. Missing origin signer/verifier fails closed with 503
+  `origin-context-unavailable`, policy pull failures map to 429
+  `policy-unavailable`, and spend is attributed to the origin budget.
 - **Metering** (`internal/metering`) — the `usage.v1` attribute set behind a
   single redaction-hook chokepoint, with batched write-behind emission and a
   durable Postgres outbox (`internal/outbox`) supporting `/v1/infer`
@@ -74,17 +118,30 @@ go build ./... && go vet ./... && go test ./...
 ```
 
 Ports: `8443` = agent token-auth listener (TLS via
-`WFP_AGENT_TLS_CERT`/`_KEY`; plaintext with a warning when unset), `9443` =
-internal mTLS listener (`WFP_INTERNAL_TLS_CERT`/`_KEY`/`_CLIENT_CA`) serving
-lease refresh and teardown admin routes (started when lease keys are
-configured), `8081` = ops (`/healthz`, `/readyz`, `/metrics`; `PORT`
-overrides). Provider keys resolve from labeled Secrets in `weftplane-keys`;
-local development can supply them via `WFP_PROVIDER_KEY_ANTHROPIC` /
-`_OPENAI` / `_AZURE_OPENAI`. Durable leases require Postgres
-(`WFP_PG_HOST`/`_PORT`/`_DATABASE`/`_USER`/`_PASSWORD`); without it the
-metering path runs in-memory. Lease keys load from `WFP_LEASE_KEY_CURRENT`
-(and `WFP_LEASE_KEY_PREVIOUS` during rotation) with `WFP_CLUSTER_NAME` and
-`WFP_INTERNAL_ALLOWED_SAS`. Shutdown is graceful on SIGTERM/SIGINT.
+`WFP_AGENT_TLS_CERT` and `WFP_AGENT_TLS_KEY`; plaintext with a warning when
+unset), `9443` = internal mTLS listener (`WFP_INTERNAL_TLS_CERT`,
+`WFP_INTERNAL_TLS_KEY`, `WFP_INTERNAL_CLIENT_CA`) serving lease refresh and
+teardown admin routes (started when lease keys are configured), `8081` = ops
+(`/healthz`, `/readyz`, `/metrics`; `PORT` overrides). Provider keys resolve
+from `WFP_PROVIDER_KEY_*` env vars (for example
+`WFP_PROVIDER_KEY_ANTHROPIC`, `WFP_PROVIDER_KEY_OPENAI`,
+`WFP_PROVIDER_KEY_AZURE_OPENAI`); the labeled-Secret reader in
+`weftplane-keys` is a design target, not yet wired in `main.go`. Durable
+state requires Postgres (`WFP_PG_HOST`/`_PORT`/`_DATABASE`/`_USER`/`_PASSWORD`):
+the `gateway` schema carries leases, the usage outbox, idempotency keys, and
+budget counters; without it metering and budgets run in-memory and leases are
+unavailable (lease keys refuse to start).
+Lease keys load from `WFP_LEASE_KEY_CURRENT` (and `WFP_LEASE_KEY_PREVIOUS`
+during rotation) with `WFP_CLUSTER_NAME` and `WFP_INTERNAL_ALLOWED_SAS`.
+Feature flags come from `WFP_FEATURE_MCP_PROXY`, `WFP_FEATURE_A2A`, and
+`WFP_FEATURE_DIRECT_PATH` (all default true; the last is read/logged only —
+the router denies `routing.mode: direct`, which Gate/Operator own). A2A peers
+come from `WFP_A2A_PEERS` (JSON; empty denies all peers). Rate limits wired
+today are `WFP_CONCURRENT_PER_RELEASE`, `WFP_CONCURRENT_PER_WORKSPACE`, and
+`WFP_EXCHANGE_RATE_PER_MIN`; other rate-limit buckets and body capture are
+reserved. Readiness (`/readyz`) requires at least one compiled-in adapter and,
+when wired, the Gate policy-pull probe and the Postgres ping. Shutdown is
+graceful on SIGTERM/SIGINT.
 
 ## License
 

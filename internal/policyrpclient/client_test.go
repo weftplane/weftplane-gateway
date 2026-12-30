@@ -205,3 +205,35 @@ func TestGzipBombCapped(t *testing.T) {
 		t.Fatalf("want CodeResourceExhausted on decompressed over-cap body, got %v", err)
 	}
 }
+
+type probeErrHandler struct{ code connect.Code }
+
+func (h probeErrHandler) Get(context.Context, *connect.Request[gatev1.RuntimePolicyGetRequest]) (*connect.Response[gatev1.RuntimePolicyGetResponse], error) {
+	return nil, connect.NewError(h.code, errors.New("probe failure"))
+}
+
+func wireProbeHandler(t *testing.T, svc gatev1connect.RuntimePolicyServiceHandler) *Client {
+	t.Helper()
+	pattern, handler := gatev1connect.NewRuntimePolicyServiceHandler(svc)
+	mux := http.NewServeMux()
+	mux.Handle(pattern, handler)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return newWithRPC(srv.Client(), srv.URL)
+}
+
+func TestProbeHealthyOnNotFound(t *testing.T) {
+	h := &handlerStub{}
+	h.notFound.Store(true)
+	if err := wireStub(t, h).Probe(context.Background()); err != nil {
+		t.Fatalf("healthy gate (NotFound on sentinel digest) = %v", err)
+	}
+}
+
+func TestProbeFailsClosedOnRPCError(t *testing.T) {
+	for _, code := range []connect.Code{connect.CodePermissionDenied, connect.CodeUnavailable, connect.CodeInternal} {
+		if err := wireProbeHandler(t, probeErrHandler{code}).Probe(context.Background()); err == nil {
+			t.Errorf("probe error code %v was treated as healthy", code)
+		}
+	}
+}

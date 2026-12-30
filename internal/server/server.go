@@ -102,8 +102,9 @@ type LeaseResolver interface {
 }
 
 // A2AResolver maps an allowlisted peer to its gateway ingress endpoint.
-// Peer discovery rides the registry; nil disables forwarding
-// with an explicit problem (never a silent misroute).
+// Endpoints come from the operator-configured peer registry
+// (WFP_A2A_PEERS); nil or an unknown peer fails closed
+// (a2a-peer-not-allowed, never a silent misroute).
 type A2AResolver interface {
 	Resolve(peer policy.A2APeer) (url string, inCluster bool, err error)
 }
@@ -519,18 +520,31 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request, l *Lease) {
 		return
 	}
 	if s.cfg.A2APeers == nil {
-		writeProblem(w, http.StatusNotImplemented, "not-implemented", "Not implemented", "peer discovery lands in wave 2")
+		writeProblem(w, http.StatusForbidden, "a2a-peer-not-allowed", "Peer not allowlisted", "peer registry is not configured")
 		return
 	}
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return
 	}
-	hops, _ := strconv.Atoi(r.Header.Get(a2a.HopHeader))
+	originContext := r.Header.Get(a2a.OriginContextHeader)
+	hops := 0
+	if originContext != "" {
+		if r.Header.Get(a2a.OriginDigestHeader) != l.ReleaseDigest || r.Header.Get(a2a.OriginLeaseHeader) != l.LeaseID {
+			writeProblem(w, http.StatusUnauthorized, "lease-invalid", "Lease invalid", "the signed origin context does not match the origin lease headers")
+			return
+		}
+		parsed, err := strconv.Atoi(r.Header.Get(a2a.HopHeader))
+		if err != nil || parsed < 0 {
+			writeProblem(w, http.StatusUnauthorized, "lease-invalid", "Lease invalid", "the signed origin context carries no valid hop count")
+			return
+		}
+		hops = parsed
+	}
 	peer := policy.A2APeer{
-		Workspace: r.Header.Get("X-WFP-Peer-Workspace"),
-		Release:   r.Header.Get("X-WFP-Peer-Release"),
-		Digest:    r.Header.Get("X-WFP-Peer-Digest"),
+		Workspace: r.Header.Get(a2a.PeerWorkspaceHeader),
+		Release:   r.Header.Get(a2a.PeerReleaseHeader),
+		Digest:    r.Header.Get(a2a.PeerDigestHeader),
 	}
 	target, inCluster, err := s.cfg.A2APeers.Resolve(peer)
 	if err != nil {
@@ -541,6 +555,7 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request, l *Lease) {
 		RequestID:       requestIDOf(w),
 		TraceID:         r.Header.Get("traceparent"),
 		OriginToken:     bearerToken(r.Header.Get("Authorization")),
+		OriginContext:   originContext,
 		Peer:            peer,
 		Hops:            hops,
 		Scopes:          l.Scopes,

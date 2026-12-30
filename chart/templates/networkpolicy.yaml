@@ -9,8 +9,8 @@
       §7.7 renders a single any-destination :443 allow rule when
       .Values.providerEgress is non-empty (the listed hosts are not
       parsed); DNS always. Ingress: agent namespaces (labeled) → :8443;
-      weftplane-system (operator lease refresher, §5.8) → :9443 — the
-      only inbound :9443 dial. */}}
+      weftplane-system (operator lease refresh, §5.8; Core teardown admin,
+      §5.5) → :9443. */}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -45,7 +45,7 @@ spec:
         - port: {{ $.Values.agentPort }}
           protocol: TCP
     {{- end }}
-    # Operator lease refresher (§5.8) → :9443 — the only inbound :9443 dial.
+    # Operator lease refresh (§5.8) and Core teardown admin (§5.5) → :9443.
     # The Gate policy pull is the only Gateway→Gate/Core egress dial today
     # (core.url is reserved; no decision-event push).
     - from:
@@ -75,6 +75,17 @@ spec:
         {{- end }}
       ports:
         - port: 9443
+          protocol: TCP
+    {{- end }}
+    {{- if and .Values.a2aPeers .Values.networkPolicy.a2aPeerEgressNamespaces }}
+    - to:
+        {{- range .Values.networkPolicy.a2aPeerEgressNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      ports:
+        - port: {{ .Values.agentPort }}
           protocol: TCP
     {{- end }}
     {{- if .Values.lens.ingestURL }}
@@ -107,13 +118,36 @@ spec:
     {{- end }}
     {{- if and .Values.leaseKeys.secretName .Values.networkPolicy.apiServerCIDR }}
     # kube-apiserver: the AgentRelease watcher (list/watch) and the
-    # TokenReview calls ride 443 to the control plane (§5.8).
+    # TokenReview calls ride 443 to the pre-DNAT control-plane Service VIP
+    # (§5.8). apiServerCIDR is the operator/fleet CIDR convention.
     - to:
         - ipBlock:
             cidr: {{ .Values.networkPolicy.apiServerCIDR | quote }}
       ports:
         - port: 443
           protocol: TCP
+    {{- end }}
+    {{- if and .Values.leaseKeys.secretName (hasKey .Values.networkPolicy "apiserverPodPorts") }}
+    {{- $podPorts := include "weftplane-gateway.apiserverPodPorts" . | fromJsonArray }}
+    {{- if $podPorts }}
+    {{- $podCIDRs := include "weftplane-gateway.apiserverPodCIDRs" . | fromJsonArray }}
+    {{- if not $podCIDRs }}
+    {{- fail "weftplane-gateway: networkPolicy.apiserverPodPorts is set but networkPolicy.apiserverPodCIDRs is empty; set apiserverPodCIDRs to the cluster apiserver node/pod CIDR(s) (or explicitly [0.0.0.0/0]), or set apiserverPodPorts: [] to omit the post-DNAT rule" }}
+    {{- end }}
+    # Post-DNAT CNIs (Calico/Canal/RKE2) see the apiserver pod/node IP and
+    # port after kube-proxy DNATs the Service VIP, not 443. Each CIDR is an
+    # explicit destination; pin node/pod CIDRs ([0.0.0.0/0] is an opt-in).
+    - to:
+        {{- range $podCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range $podPorts }}
+        - port: {{ int . }}
+          protocol: TCP
+        {{- end }}
+    {{- end }}
     {{- end }}
     {{- with .Values.providerEgress }}
     # providerEgress is not a per-host allowlist: the listed hosts are not

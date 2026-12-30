@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -129,6 +130,21 @@ func (c *Client) Fetch(ctx context.Context, releaseDigest string) (*policy.Docum
 		return nil, fmt.Errorf("policyrpclient: document rejected: %w", err)
 	}
 	return &doc, nil
+}
+
+// Probe verifies the policy pull path is reachable and authorized: a Get
+// with a sentinel digest answers NotFound on a healthy gate. Any other
+// error fails readiness closed.
+func (c *Client) Probe(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	_, err := c.rpc.Get(ctx, connect.NewRequest(&gatev1.RuntimePolicyGetRequest{
+		ReleaseDigest: "sha256:" + strings.Repeat("0", 64),
+	}))
+	if err == nil || connect.CodeOf(err) == connect.CodeNotFound {
+		return nil
+	}
+	return fmt.Errorf("policyrpclient: probe: %w", err)
 }
 
 // cappedTransport bounds the response body read before Connect decodes

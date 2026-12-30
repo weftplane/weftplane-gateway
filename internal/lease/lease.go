@@ -123,15 +123,19 @@ func loadOne(pemBytes []byte) (*Signer, error) {
 func (s *Signer) Mint(c Claims, now time.Time) (string, error) {
 	c.Issued = now.UTC().Unix()
 	c.Expires = now.UTC().Add(TokenTTL).Unix()
-	header, err := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": s.KID})
+	return s.mintTyped("JWT", c)
+}
+
+func (s *Signer) mintTyped(typ string, payload any) (string, error) {
+	header, err := json.Marshal(map[string]string{"alg": "ES256", "typ": typ, "kid": s.KID})
 	if err != nil {
 		return "", err
 	}
-	payload, err := json.Marshal(c)
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
-	signing := base64URL(header) + "." + base64URL(payload)
+	signing := base64URL(header) + "." + base64URL(body)
 	digest := sha256.Sum256([]byte(signing))
 	sig, err := ecdsa.SignASN1(rand.Reader, s.key, digest[:])
 	if err != nil {
@@ -158,27 +162,30 @@ func VerifyKeys(signers []*Signer) []VerifyKey {
 	return out
 }
 
-// Verify checks alg/kid, signature, expiry, and the audience prefix; an
-// audience check per surface rides HasAudience. Returns claims.
-func Verify(keysets []VerifyKey, token string, now time.Time) (Claims, error) {
+type jwtHeader struct {
+	Alg string `json:"alg"`
+	Typ string `json:"typ"`
+	KID string `json:"kid"`
+}
+
+// verifyJWT checks alg/kid and the ES256 signature, returning the decoded
+// header and payload; claim and expiry checks ride the typed verifiers.
+func verifyJWT(keysets []VerifyKey, token string) (jwtHeader, []byte, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[2] == "" {
-		return Claims{}, ErrInvalidToken
+		return jwtHeader{}, nil, ErrInvalidToken
 	}
-	var h struct {
-		Alg string `json:"alg"`
-		KID string `json:"kid"`
-	}
+	var h jwtHeader
 	hb, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return Claims{}, ErrInvalidToken
+		return jwtHeader{}, nil, ErrInvalidToken
 	}
 	if err := json.Unmarshal(hb, &h); err != nil || h.Alg != "ES256" {
-		return Claims{}, ErrInvalidToken
+		return jwtHeader{}, nil, ErrInvalidToken
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sig) != 64 {
-		return Claims{}, ErrInvalidToken
+		return jwtHeader{}, nil, ErrInvalidToken
 	}
 	found := false
 	for _, k := range keysets {
@@ -189,21 +196,101 @@ func Verify(keysets []VerifyKey, token string, now time.Time) (Claims, error) {
 		r, s := new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])
 		digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 		if !ecdsa.Verify(k.Pub, digest[:], r, s) {
-			return Claims{}, ErrInvalidToken
+			return jwtHeader{}, nil, ErrInvalidToken
 		}
 	}
 	if !found {
+		return jwtHeader{}, nil, ErrInvalidToken
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return jwtHeader{}, nil, ErrInvalidToken
+	}
+	return h, payload, nil
+}
+
+// Verify checks alg/kid, signature, expiry, and the audience prefix; an
+// audience check per surface rides HasAudience. Returns claims.
+func Verify(keysets []VerifyKey, token string, now time.Time) (Claims, error) {
+	h, payload, err := verifyJWT(keysets, token)
+	if err != nil || h.Typ != "JWT" {
 		return Claims{}, ErrInvalidToken
 	}
 	var c Claims
-	pb, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || json.Unmarshal(pb, &c) != nil {
+	if json.Unmarshal(payload, &c) != nil {
 		return Claims{}, ErrInvalidToken
 	}
 	if c.LeaseID == "" || len(c.Aud) == 0 || now.UTC().Unix() >= c.Expires {
 		return Claims{}, ErrInvalidToken
 	}
 	return c, nil
+}
+
+// OriginContextTTL bounds a forwarded gateway-signed A2A origin context.
+const OriginContextTTL = 2 * time.Minute
+
+// OriginClaims is the gateway-signed A2A origin context carried across
+// gateway hops (§5.7, §6.4): the originating lease/release identity and
+// the hop count this hop presents.
+type OriginClaims struct {
+	OriginLeaseID string `json:"wfp:origin_lease"`
+	ReleaseRef    string `json:"wfp:ref"`
+	ReleaseDigest string `json:"wfp:digest"`
+	WorkspaceID   string `json:"wfp:ws"`
+	ProjectID     string `json:"wfp:pj"`
+	Hops          int    `json:"wfp:hops"`
+	Issued        int64  `json:"iat"`
+	Expires       int64  `json:"exp"`
+}
+
+// OriginCodec mints and verifies gateway-signed A2A origin contexts. The
+// same ES256 lease keyset signs and verifies, so peers in the shared
+// platform trust domain accept each other's contexts.
+type OriginCodec struct {
+	Signer *Signer
+	Keys   []VerifyKey
+	Now    func() time.Time
+}
+
+func (c *OriginCodec) now() time.Time {
+	if c != nil && c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+// Mint signs an origin context for the next hop.
+func (c *OriginCodec) Mint(claims OriginClaims) (string, error) {
+	if c == nil || c.Signer == nil {
+		return "", errors.New("lease: origin signer not configured")
+	}
+	if claims.OriginLeaseID == "" || claims.ReleaseRef == "" || claims.ReleaseDigest == "" || claims.Hops < 0 {
+		return "", errors.New("lease: incomplete origin claims")
+	}
+	now := c.now().UTC()
+	claims.Issued = now.Unix()
+	claims.Expires = now.Add(OriginContextTTL).Unix()
+	return c.Signer.mintTyped("wfp-origin+jwt", claims)
+}
+
+// Verify validates an origin context signature and expiry.
+func (c *OriginCodec) Verify(token string) (OriginClaims, error) {
+	if c == nil || len(c.Keys) == 0 {
+		return OriginClaims{}, ErrInvalidToken
+	}
+	h, payload, err := verifyJWT(c.Keys, token)
+	if err != nil || h.Typ != "wfp-origin+jwt" {
+		return OriginClaims{}, ErrInvalidToken
+	}
+	var claims OriginClaims
+	if json.Unmarshal(payload, &claims) != nil {
+		return OriginClaims{}, ErrInvalidToken
+	}
+	if claims.OriginLeaseID == "" || claims.ReleaseRef == "" || claims.ReleaseDigest == "" ||
+		claims.Hops < 0 || c.now().UTC().Unix() >= claims.Expires {
+		return OriginClaims{}, ErrInvalidToken
+	}
+	return claims, nil
 }
 
 // JWKS renders the RFC 7517 document for /.well-known/jwks.json (§5.8).

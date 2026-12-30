@@ -384,6 +384,12 @@ func TestBudgetDenialPreDial(t *testing.T) {
 	if !found {
 		t.Error("budget denial must be recorded")
 	}
+	if got := h.budg.DeniedExceeded(); got != 1 {
+		t.Errorf("denied exceeded = %d, want 1", got)
+	}
+	if got := h.budg.AcceptedReservations(); got != 0 {
+		t.Errorf("accepted = %d, want 0", got)
+	}
 }
 
 func TestPolicyUnavailableFailsClosed(t *testing.T) {
@@ -590,6 +596,34 @@ func TestConcurrencyGuard(t *testing.T) {
 	done()
 	if _, err := g.Acquire("r", "w", 1, 10); err != nil {
 		t.Fatalf("released slot must be reacquirable: %v", err)
+	}
+}
+
+func TestConcurrencyRateLimitCountsDenial(t *testing.T) {
+	a := newFake("fake-a", fakeOutcome{status: 200, body: `{"u_in":1,"u_out":1}`})
+	h := newHarness(t, nil, a)
+	g := NewConcurrencyGuard()
+	h.rt.deps.Concurrency = g
+	req := testReq("sha256:t", inferReq("m-a"))
+	req.ConcurrencyReleaseCap = 1
+	req.ConcurrencyWorkspaceCap = 1
+	done, err := g.Acquire(req.ReleaseRef, req.WorkspaceID, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+
+	if _, err := h.rt.Route(context.Background(), req, nil); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("want rate-limited, got %v", err)
+	}
+	if got := h.budg.DeniedRateLimited(); got != 1 {
+		t.Errorf("denied rate limited = %d, want 1", got)
+	}
+	if got := h.budg.AcceptedReservations(); got != 0 {
+		t.Errorf("accepted = %d, want 0", got)
+	}
+	if a.calls != 0 {
+		t.Errorf("rate-limited request must not dial, a=%d", a.calls)
 	}
 }
 
