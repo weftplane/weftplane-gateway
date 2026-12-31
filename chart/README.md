@@ -5,10 +5,10 @@ Helm chart for Weftplane Gateway
 
 ## Install
 
-From the OCI registry (pinned release, chart 1.0.2):
+From the OCI registry (pinned release, chart 1.0.3):
 
 ```sh
-helm install weftplane-gateway oci://ghcr.io/weftplane/weftplane-gateway --version 1.0.2
+helm install weftplane-gateway oci://ghcr.io/weftplane/weftplane-gateway --version 1.0.3
 ```
 
 Or from a checkout of this repository:
@@ -19,7 +19,9 @@ helm install weftplane-gateway ./chart
 
 A checkout install renders the image tag from the chart's `appVersion`
 at the checked-out commit, so it does not pin a released version; prefer
-the OCI path above for release installs.
+the OCI path above for release installs. To pin an exact image digest
+instead of a tag, set `--set image.digest=sha256:<64 lowercase hex>`
+(`repository@digest`; a malformed digest fails the render).
 
 ## Values
 
@@ -29,7 +31,8 @@ the OCI path above for release installs.
 | `autoscaling.enabled` / `minReplicas` / `maxReplicas` / `targetCPUUtilizationPercentage` | `true` / `2` / `10` / `70` | HorizontalPodAutoscaler (`autoscaling/v2`) over CPU utilization; disabled = fixed `replicaCount` |
 | `autoscaling.extraMetrics` | `[]` | Custom HPA metrics appended verbatim to `spec.metrics` (e.g. an in-flight-streams Pods/External metric adapter) |
 | `image.repository` | `ghcr.io/weftplane/weftplane-gateway` | Container image |
-| `image.tag` | `""` (chart `appVersion`) | Image tag |
+| `image.tag` | `""` (chart `appVersion`) | Image tag; defaults to `v<appVersion>`, ignored when `image.digest` is set |
+| `image.digest` | `""` | Optional image digest pin, `sha256:<64 lowercase hex>`. When set, the Deployment renders `repository@digest` (tag ignored); a malformed digest fails the render |
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `imagePullSecrets` | `[]` | Pull secrets for private registries |
 | `agentPort` | `8443` | Agent/Studio listener (`/v1/infer`, passthrough, MCP, A2A, exchange, budget register, JWKS; lease-token authn on data paths) |
@@ -58,42 +61,96 @@ the OCI path above for release installs.
 | `rateLimits.concurrentPerRelease` / `concurrentPerWorkspace` | `10` / `200` | `WFP_CONCURRENT_PER_RELEASE` / `WFP_CONCURRENT_PER_WORKSPACE`: in-flight model-route concurrency caps (429 `rate-limited` when full) |
 | `rateLimits.modelPerWorkspace` / `modelPerRelease` / `modelTokensPerMinute` / `mcpPerWorkspace` / `mcpPerRelease` / `a2aPerWorkspace` | §7.5 defaults | **Reserved** — present in `values.yaml` only; no template or process code consumes them yet |
 | `bodyCaptureDefault` | `false` | Deny-side body-capture default (§7.4). **Reserved** — `usage.v1` records never carry bodies and no body-capture path exists; changing it has no effect |
-| `providerEgress` | `[api.anthropic.com:443, api.openai.com:443]` | Provider API egress values. **Not a per-host allowlist:** any non-empty value renders a single any-destination `:443` allow rule (the listed hosts are not parsed); empty disables the rule. Use an egress proxy/cluster policy to narrow provider access |
-| `networkPolicy.enabled` | `true` | Default-deny NetworkPolicy with the §7.7 allows; set `false` when a cluster-wide default-deny policy already governs the namespace |
+| `providerEgress` | `[]` | Provider API egress values (host:port entries; informational only — hosts are not parsed). **Fail-closed:** empty renders no provider egress rule. Non-empty renders `:443` egress only when destination-pinned by `providerEgressCIDRs`, or when the explicit `providerEgressAllowAny: true` opt-in is set; non-empty with neither fails the render |
+| `providerEgressCIDRs` | `[]` | Destination CIDR(s) for provider `:443` egress; one `ipBlock` per strictly validated IPv4/IPv6 CIDR (see [CIDR validation](#cidr-validation)). Catch-all entries (prefix length 0 for either family, e.g. `0.0.0.0/0`, `::/0`, `10.0.0.0/0`) are refused unless `providerEgressAllowAny: true` (any-destination mode ignores CIDRs). Invalid CIDRs fail the render |
+| `providerEgressAllowAny` | `false` | Explicit opt-in for any-destination `:443` provider egress (`to: []`). Takes precedence over `providerEgressCIDRs` (ignored in this mode); documented warning is rendered in the policy. Prefer pinning `providerEgressCIDRs`. Must be a boolean — a string `"true"` fails the render |
+| `networkPolicy.enabled` | `true` | Default-deny NetworkPolicy with the §7.7 allows (must be a real boolean; a null or non-boolean value fails the render); set `false` when a cluster-wide default-deny policy already governs the namespace (also skips CIDR/opt-in validation) |
 | `networkPolicy.dnsPorts` | `[53, 853]` | DNS egress ports |
 | `networkPolicy.studioIngressNamespaces` | `[]` | Namespaces allowed to reach the agent port with a projected token (H-2(b)); the studio is not an agent namespace and must not wear the agent-namespace label |
 | `networkPolicy.gateCoreEgressNamespaces` | `[weftplane-system]` | Namespaces hosting the Gate/Core services the gateway dials at `:9443`; the egress rule renders when `gate.url` or `core.url` is set. Gate policy pull is the only wired dial today (`core.url` is reserved), and NetworkPolicy cannot express DNS names, so the namespace is the boundary |
-| `networkPolicy.a2aPeerEgressNamespaces` | `[]` | Namespaces hosting in-cluster A2A peers (rendered when `a2aPeers` is non-empty): egress to those namespaces on `agentPort`. External https peers ride the `providerEgress` `:443` allowance (so use port 443, or widen egress separately) |
-| `networkPolicy.apiServerCIDR` | `""` | Pre-DNAT control-plane Service CIDR for the AgentRelease watcher + TokenReview `:443` allow; rendered only when `leaseKeys.secretName` is set. On post-DNAT CNIs see `networkPolicy.apiserverPodPorts` below |
-| `networkPolicy.apiserverPodPorts` | `[6443]` | Post-DNAT apiserver pod/node TCP ports (integers 1..65535) for the AgentRelease watcher + TokenReview path when `leaseKeys.secretName` is set; non-empty requires `networkPolicy.apiserverPodCIDRs`; `[]` omits the rule for CNIs that preserve port 443; falsey scalars (`0`, `false`, `""`) and invalid entries fail the render — see below |
-| `networkPolicy.apiserverPodCIDRs` | `[]` | Destination CIDR(s) (IPv4 or IPv6) for the post-DNAT apiserver allow, rendered as one `ipBlock` per CIDR under the same `leaseKeys.secretName` gate. Pin to the cluster's node/pod CIDRs in production; `[0.0.0.0/0]` or `::/0` is an explicit any-destination opt-in. Empty with non-empty `apiserverPodPorts` fails the render — set `apiserverPodPorts: []` to omit the rule — see below |
+| `networkPolicy.a2aPeerEgressNamespaces` | `[]` | Namespaces hosting in-cluster A2A peers (rendered when `a2aPeers` is non-empty): egress to those namespaces on `agentPort`. External https peers ride provider egress (`:443`) only when `providerEgress` is enabled with `providerEgressCIDRs` or `providerEgressAllowAny` |
+| `networkPolicy.apiServerCIDR` | `""` | Pre-DNAT control-plane Service CIDR (strictly validated IPv4/IPv6, see [CIDR validation](#cidr-validation)) for the AgentRelease watcher + TokenReview `:443` allow; rendered only when `leaseKeys.secretName` and `apiServerCIDR` are set. Catch-all entries (prefix length 0) fail the render unless `networkPolicy.apiserverAllowAny: true`. Empty (default) renders no rule. On post-DNAT CNIs see `networkPolicy.apiserverPodPorts` below |
+| `networkPolicy.apiserverPodPorts` | `[]` | Post-DNAT apiserver pod/node TCP ports (integers 1..65535) for the AgentRelease watcher + TokenReview path when `leaseKeys.secretName` is set; `[]` (default) renders no rule (fail-closed; CNIs preserving port 443 need nothing here); non-empty requires `networkPolicy.apiserverPodCIDRs`; falsey scalars (`0`, `false`, `""`) and invalid entries fail the render — see below |
+| `networkPolicy.apiserverPodCIDRs` | `[]` | Destination CIDR(s) for the post-DNAT apiserver allow, rendered as one `ipBlock` per strictly validated IPv4/IPv6 CIDR under the same `leaseKeys.secretName` gate. Pin to the cluster's node/pod CIDRs in production; catch-all entries (prefix length 0, e.g. `0.0.0.0/0` or `::/0`) fail the render unless `networkPolicy.apiserverAllowAny: true` (no default). Empty with non-empty `apiserverPodPorts` fails the render — set `apiserverPodPorts: []` to omit the rule — see below |
+| `networkPolicy.apiserverAllowAny` | `false` | Explicit opt-in permitting catch-all entries (prefix length 0 for either family, e.g. `0.0.0.0/0`, `::/0`, `10.0.0.0/0`) in `networkPolicy.apiServerCIDR` and `networkPolicy.apiserverPodCIDRs`. It only permits catch-all entries: empty lists still render no rule. Must be a boolean — a string `"true"` fails the render |
 | `resources` | design-gateway.md §9 baseline | Pod resources |
 | `probes.livenessPath` / `readinessPath` | `/healthz` / `/readyz` | Probe paths. `/readyz` checks at least one adapter is compiled in, plus — when wired — the Gate policy-pull probe (`gate.url`) and the Postgres gateway-schema ping (`postgres.host`); any failing dependency answers 503 |
 
-### `networkPolicy.apiServerCIDR`, `networkPolicy.apiserverPodPorts`, and `networkPolicy.apiserverPodCIDRs`
+### CIDR validation
+
+Every chart CIDR input (`networkPolicy.apiServerCIDR`,
+`networkPolicy.apiserverPodCIDRs`, `providerEgressCIDRs`) is validated
+strictly at render time and fails the render when malformed:
+
+- IPv4: exactly four decimal octets (`0`–`255`), prefix `0`–`32`
+  (`a.b.c.d/prefix`).
+- IPv6: `1`–`4` hex-digit groups; no dots, whitespace, or zone id. At most
+  one `::`; without `::` exactly 8 groups; with `::` fewer than 8 groups.
+  Prefix `0`–`128` (`addr/prefix`).
+- Catch-all means prefix length `0` for either family (e.g. `0.0.0.0/0`,
+  `::/0`, `10.0.0.0/0`), detected semantically rather than by exact text.
+  `networkPolicy.apiServerCIDR` / `apiserverPodCIDRs` catch-alls require
+  `networkPolicy.apiserverAllowAny: true`; `providerEgressCIDRs` catch-alls
+  require `providerEgressAllowAny: true`.
+- Both `apiserverAllowAny` and `providerEgressAllowAny` must be booleans
+  (`kindIs "bool"`); a string `"true"` fails the render. They only permit
+  catch-all entries — they never emit a rule for an empty CIDR list.
+
+### Provider egress (`providerEgress`, `providerEgressCIDRs`, `providerEgressAllowAny`)
+
+Provider egress is fail-closed and empty by default (`providerEgress: []`):
+the rendered NetworkPolicy carries no provider egress rule and no
+`0.0.0.0/0` default. `providerEgress` is informational — the listed
+`host:port` entries are not parsed by the template.
+
+- **Pinned (recommended):** set `providerEgress` to the provider endpoints and
+  `providerEgressCIDRs` to the destination IPv4/IPv6 CIDR(s) (strict syntax
+  above). The chart renders one `ipBlock` per validated CIDR on port `443`.
+  Malformed entries fail the render; catch-all entries (prefix length `0`,
+  e.g. `0.0.0.0/0` or `::/0`) are refused in this list (use
+  `providerEgressAllowAny: true` for any-destination egress).
+- **Explicit any-destination opt-in:** set `providerEgressAllowAny: true`.
+  This renders the legacy any-destination `:443` rule (`to: []`) with a
+  warning comment, and takes precedence over `providerEgressCIDRs` (which is
+  ignored in this mode). Use only where provider IPs cannot be pinned.
+- **Neither configured:** a non-empty `providerEgress` with an empty
+  `providerEgressCIDRs` and `providerEgressAllowAny: false` fails the render
+  with an actionable error. To disable provider egress entirely, leave
+  `providerEgress: []`.
+
+### `networkPolicy.apiServerCIDR`, `networkPolicy.apiserverPodPorts`, `networkPolicy.apiserverPodCIDRs`, and `networkPolicy.apiserverAllowAny`
 
 `apiServerCIDR` renders a `:443` ipBlock allow for the AgentRelease watcher
 (`list/watch`) and TokenReview path when `leaseKeys.secretName` is set
 (`templates/networkpolicy.yaml`). It follows the pre-DNAT control-plane
-Service VIP convention.
+Service VIP convention; the value is validated as a strict IPv4/IPv6 CIDR
+(see [CIDR validation](#cidr-validation)) and an empty value (default)
+renders no rule. Catch-all entries (prefix length `0`) fail the render
+unless `networkPolicy.apiserverAllowAny: true`.
 
 On Calico/Canal/RKE2-style CNIs, NetworkPolicy is evaluated after kube-proxy
 DNATs `kubernetes.default:443` to the apiserver's node/pod port (commonly
 `6443`), so a `:443` rule alone blackholes. `apiserverPodPorts` (default
-`[6443]`) adds a TCP allow for each listed integer port (1..65535; invalid
-entries and falsey scalars `0`/`false`/`""` fail the render) under the same
-`leaseKeys.secretName` gate. The destination is the post-DNAT apiserver
-node/pod IP, not the Service VIP.
+`[]`, fail-closed — no rule) adds a TCP allow for each listed integer port
+(1..65535; invalid entries and falsey scalars `0`/`false`/`""` fail the
+render) under the same `leaseKeys.secretName` gate. The destination is the
+post-DNAT apiserver node/pod IP, not the Service VIP.
 
 `apiserverPodCIDRs` (default `[]`) supplies the destination scope: the chart
-renders one `ipBlock` per validated IPv4/IPv6 CIDR in a single egress rule
-alongside the validated ports. Pin it to the cluster's node/pod CIDRs in
-production; `[0.0.0.0/0]` (or `::/0`) is an explicit opt-in to any
-destination. A non-empty `apiserverPodPorts` with an empty
+renders one `ipBlock` per strictly validated IPv4/IPv6 CIDR in a single
+egress rule alongside the validated ports. Pin it to the cluster's node/pod
+CIDRs in production; catch-all entries (prefix length `0`, e.g. `0.0.0.0/0`
+or `::/0`) fail the render unless `networkPolicy.apiserverAllowAny: true`
+(there is no default CIDR). A non-empty `apiserverPodPorts` with an empty
 `apiserverPodCIDRs` fails the render; set `apiserverPodPorts: []` to omit
 the post-DNAT rule on CNIs that preserve port 443 (`[]`, `"[]"`, and `{}`
 are valid opt-outs). Invalid CIDRs fail the render. The `apiServerCIDR`
 `:443` rule is unchanged.
+
+`apiserverAllowAny` (default `false`) is the explicit opt-in that permits
+catch-all entries in `apiServerCIDR` and `apiserverPodCIDRs`; it must be a
+boolean. It only permits catch-all entries and never creates a rule when
+the lists are empty.
 
 The ClusterRole grants exactly what the shipped code paths use:
 `tokenreviews` create (the `/v1/token/exchange` service-account path) and

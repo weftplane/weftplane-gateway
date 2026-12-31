@@ -16,7 +16,11 @@ autoscaling:
 
 image:
   repository: ghcr.io/weftplane/weftplane-gateway
-  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  tag: "" # defaults to v-prefixed .Chart.AppVersion; ignored when digest is set
+  # Optional image digest pin: sha256:<64 lowercase hex>. When set, the
+  # Deployment renders repository@digest (tag ignored); malformed values
+  # fail the render. Empty = tag behavior.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -181,13 +185,25 @@ rateLimits:
 # effect.
 bodyCaptureDefault: false
 
-# Provider API egress (§7.7). The default opens api.anthropic.com:443 and
-# api.openai.com:443. Any non-empty value renders a single any-destination
-# :443 allow rule (the listed hosts are not parsed); empty disables the
-# rule. Use an egress proxy/cluster policy to narrow provider access.
-providerEgress:
-  - api.anthropic.com:443
-  - api.openai.com:443
+# Provider API egress (§7.7). Fail-closed: empty (default) renders no
+# provider :443 egress rule. Non-empty providerEgress (provider host:port
+# entries; informational only — hosts are not parsed) renders :443 egress
+# only when destination-pinned by providerEgressCIDRs, or when the explicit
+# providerEgressAllowAny: true opt-in is set. Non-empty providerEgress with
+# neither fails the render. When providerEgressAllowAny is true it takes
+# precedence over providerEgressCIDRs and renders the any-destination
+# rule (not recommended outside environments that cannot pin provider IPs).
+providerEgress: []
+# Destination CIDR(s) for provider :443 egress, strictly validated: IPv4
+# (four decimal octets 0..255, /0..32) or IPv6 (1-4 hex-digit groups, at
+# most one "::", 8 groups without "::" or fewer than 8 with it, /0..128),
+# no whitespace or zone. One ipBlock renders per CIDR. Catch-all entries
+# (prefix length 0 for either family, e.g. 0.0.0.0/0 or ::/0) are refused
+# unless providerEgressAllowAny is true; use providerEgressAllowAny for
+# any destination.
+providerEgressCIDRs: []
+# Must be a boolean (string "true" fails the render).
+providerEgressAllowAny: false
 
 resources:
   requests:
@@ -225,25 +241,34 @@ networkPolicy:
     - weftplane-system
   # Namespaces hosting in-cluster A2A peers when a2aPeers is non-empty:
   # egress to those namespaces on agentPort is allowed. External https
-  # peers ride the providerEgress :443 allowance.
+  # peers ride provider egress (:443) only when providerEgress is enabled
+  # with providerEgressCIDRs or providerEgressAllowAny.
   a2aPeerEgressNamespaces: []
   # Control-plane CIDR for the AgentRelease watcher + TokenReview calls
   # (443, pre-DNAT Service VIP) when lease keys are wired. NetworkPolicy
   # cannot express the kubernetes.default DNS name on all CNIs; set the
-  # apiserver service CIDR explicitly.
+  # apiserver service CIDR explicitly. Strictly validated IPv4/IPv6 CIDR;
+  # catch-all entries (prefix length 0) fail unless apiserverAllowAny is
+  # true; empty (default) renders no rule.
   apiServerCIDR: ""
   # Post-DNAT CNIs (Calico/Canal/RKE2) enforce NetworkPolicy after
   # kube-proxy DNATs the kubernetes.default :443 Service VIP to the
   # apiserver pod/node port (commonly 6443), so the 443 rule never matches.
   # When lease keys are wired, allow TCP to these apiserver pod ports
   # (integers 1..65535) for the AgentRelease watcher and TokenReview path.
-  # Non-empty requires networkPolicy.apiserverPodCIDRs; [] omits the rule
-  # (CNIs preserving 443). Falsey scalars (0, false, "") fail the render.
-  apiserverPodPorts: [6443]
+  # Empty (default) renders no rule (fail-closed). Non-empty requires
+  # networkPolicy.apiserverPodCIDRs; falsey scalars (0, false, "") fail.
+  apiserverPodPorts: []
   # Destination CIDR(s) for the post-DNAT apiserver allow above, rendered as
   # one ipBlock per CIDR under the same leaseKeys.secretName gate. Pin these
-  # to the cluster's node/pod CIDR(s) in production; [0.0.0.0/0] (or IPv6
-  # ::/0) is an explicit opt-in to any destination. An empty list omits
-  # nothing by itself but fails the render when apiserverPodPorts is
-  # non-empty; set apiserverPodPorts: [] to omit the post-DNAT rule.
+  # to the cluster's node/pod CIDR(s) in production. Strictly validated
+  # IPv4/IPv6 CIDRs; catch-all entries (prefix length 0) fail unless
+  # apiserverAllowAny is true. Empty (default) renders no rule and fails the
+  # render when apiserverPodPorts is non-empty; set apiserverPodPorts: []
+  # (or supply CIDRs) to omit/satisfy the rule.
   apiserverPodCIDRs: []
+  # Explicit opt-in permitting catch-all entries (prefix length 0 for either
+  # family, e.g. 0.0.0.0/0 or ::/0) in apiServerCIDR and apiserverPodCIDRs.
+  # It only permits catch-all entries; empty lists still render no rule.
+  # Must be a boolean (string "true" fails the render).
+  apiserverAllowAny: false

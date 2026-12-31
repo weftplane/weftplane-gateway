@@ -20,13 +20,32 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 ## Install (pinned chart)
 
 ```sh
-helm install weftplane-gateway oci://ghcr.io/weftplane/weftplane-gateway --version 1.0.2
+helm install weftplane-gateway oci://ghcr.io/weftplane/weftplane-gateway --version 1.0.3
 ```
 
-The chart defaults to image tag `v1.0.2` (chart `appVersion`) and
+The chart defaults to image tag `v1.0.3` (chart `appVersion`) and
 `replicaCount: 2` with an `autoscaling/v2` HPA (CPU target 70%, 2–10 replicas).
+Pin an exact image digest with `image.digest` (`sha256:<64 lowercase hex>`,
+rendered as `repository@digest`; a malformed digest fails the render).
+The NetworkPolicy is fail-closed by default: `providerEgress` is empty
+(no provider `:443` rule) until set together with `providerEgressCIDRs` or
+the explicit `providerEgressAllowAny: true` opt-in, and
+`networkPolicy.apiserverPodPorts` / `apiserverPodCIDRs` default to `[]` (no
+rule). All chart CIDR inputs are strictly validated as IPv4 (`a.b.c.d/0..32`)
+or IPv6 (hex-group CIDR, no whitespace/zone); catch-all entries (prefix
+length 0, e.g. `0.0.0.0/0`, `::/0`) fail the render unless the matching
+boolean opt-in is true — `networkPolicy.apiserverAllowAny` for
+`apiServerCIDR`/`apiserverPodCIDRs`, `providerEgressAllowAny` for
+`providerEgressCIDRs` — and neither opt-in emits a rule for an empty list.
 See [chart/README.md](chart/README.md) for the required TLS/lease-key
 values and the full values reference.
+
+The `ghcr.io/weftplane/weftplane-gateway` image and the `weftplane-gateway` OCI
+chart are keyless cosign-signed. Images carry SPDX JSON SBOM and SLSA-lite
+provenance attestations (verified in-workflow), and each release creates a
+GitHub release with the chart package attached; both come from the shared
+`component-release.yml` workflow in `weftplane/weftplane`, which requires a
+successful `ci.yml` push run on `main` for the tagged commit before publishing.
 
 ## Capabilities
 

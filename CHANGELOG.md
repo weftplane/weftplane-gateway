@@ -2,6 +2,63 @@
 
 Inference and agent-traffic gateway: policy routing, metering, leases.
 
+## v1.0.3 (2026-12-31)
+
+Release train: chart image.digest pinning, provider egress destination controls (providerEgressCIDRs/providerEgressAllowAny), apiserver ingress catch-all opt-in (networkPolicy.apiserverAllowAny), strict CIDR validation, apiserverPodPorts default [], docs updates, and migration to the shared component-release.yml workflow.
+
+### Added
+
+- Chart `image.digest` (default `""`): when set to `sha256:<64 lowercase
+  hex>`, the Deployment renders `repository@digest` (tag ignored); a
+  malformed digest fails the render.
+- Chart `providerEgressCIDRs` (default `[]`) and `providerEgressAllowAny`
+  (default `false`) for destination-pinned or explicitly any-destination
+  provider `:443` egress.
+- Chart `networkPolicy.apiserverAllowAny` (default `false`): explicit
+  boolean opt-in permitting catch-all (prefix length 0) entries in
+  `networkPolicy.apiServerCIDR` and `networkPolicy.apiserverPodCIDRs`.
+  Without it catch-all entries fail the render with a message naming
+  `gateway.networkPolicy.apiserverAllowAny`. It only permits catch-all
+  entries; empty lists still render no rule.
+
+### Changed
+
+- Chart CIDR validation is now strict for all inputs
+  (`networkPolicy.apiServerCIDR`, `networkPolicy.apiserverPodCIDRs`,
+  `providerEgressCIDRs`): IPv4 is four decimal octets 0–255 with prefix
+  0–32; IPv6 is 1–4 hex-digit groups with at most one `::`, exactly 8
+  groups without `::` and fewer than 8 with it, prefix 0–128; whitespace
+  and zone ids are rejected. Catch-all detection is semantic (prefix length
+  0 for either family, e.g. `0.0.0.0/0`, `::/0`, `10.0.0.0/0`), not
+  exact-string match. `networkPolicy.apiserverAllowAny` and
+  `providerEgressAllowAny` must be booleans (`kindIs "bool"`); a string
+  `"true"` fails the render. `networkPolicy.enabled` must also be a real
+  boolean: a null or non-boolean value fails the render instead of silently
+  dropping the NetworkPolicy.
+- Provider egress is now fail-closed: `providerEgress` defaults to `[]`
+  and renders no provider `:443` rule. A non-empty `providerEgress`
+  requires `providerEgressCIDRs` (one `ipBlock` per strictly validated
+  IPv4/IPv6 CIDR; catch-all prefix-length-0 entries are refused unless
+  `providerEgressAllowAny: true`) or the explicit `providerEgressAllowAny:
+  true` opt-in (renders the any-destination `to: []` rule with a warning
+  comment and takes precedence over `providerEgressCIDRs`, which are
+  ignored in that mode); non-empty with neither fails the render.
+- Chart `networkPolicy.apiserverPodPorts` now defaults to `[]` (no rule,
+  fail-closed). The existing fail-render when it is non-empty with empty
+  `networkPolicy.apiserverPodCIDRs` is preserved, `networkPolicy.apiServerCIDR`
+  is strictly validated as an IPv4/IPv6 CIDR (empty = no rule; catch-all
+  entries require `networkPolicy.apiserverAllowAny: true`), and no
+  `0.0.0.0/0` default exists anywhere in chart values or templates.
+- **Release workflow:** `.github/workflows/release.yml` is now a thin caller of
+  the shared `component-release.yml` reusable workflow in `weftplane/weftplane`
+  (pinned to `release-actions-v1`). Each release first waits for a successful
+  `ci.yml` push run on `main` for the tagged commit, then guards the tag
+  against the chart version, keyless cosign-sign the image with SPDX JSON
+  SBOM and SLSA-lite provenance attestations (verified in-workflow), keyless
+  cosign-sign the OCI chart, and create a GitHub release with the chart package
+  attached.
+  Previously published artifacts are not retroactively signed.
+
 ## v1.0.2 (2026-12-30)
 
 ### Added

@@ -641,21 +641,40 @@ Default-deny both directions in `weftplane-system`; explicit allows:
 | Egress | gateway → `core:9443` | 9443 | decision events (reserved in v1) |
 | Egress | gateway → `lens-ingest:443` | 443 | usage batches (§5.5) |
 | Egress | gateway → `postgres:5432` | 5432 | `gateway` schema |
-| Egress | gateway → provider APIs | 443 | per-adapter egress (configurable allowlist in chart values; air-gapped installs mirror these endpoints) |
-| Egress | gateway → kube-apiserver | 443 + apiserver pod ports (`6443` default) | AgentRelease watcher (list/watch) + TokenReview (§5.8), rendered only when `leaseKeys.secretName` is set. `networkPolicy.apiServerCIDR` bounds the pre-DNAT `:443` allow; `networkPolicy.apiserverPodPorts` adds post-DNAT pod-port TCP allows (default `[6443]`, `[]` opts out) scoped to `networkPolicy.apiserverPodCIDRs` (one `ipBlock` per IPv4/IPv6 CIDR; pin to node/pod CIDRs, `[0.0.0.0/0]` is explicit any-destination opt-in) for CNIs such as Calico/Canal that DNAT the Service VIP to the apiserver node/pod IP. Non-empty ports with empty CIDRs fail the render |
+| Egress | gateway → provider APIs | 443 | per-adapter egress; fail-closed chart defaults: empty `providerEgress` renders no rule, non-empty requires destination-pinned `providerEgressCIDRs` or the explicit `providerEgressAllowAny: true` opt-in (any-destination, not recommended); air-gapped installs mirror these endpoints |
+| Egress | gateway → kube-apiserver | 443 + apiserver pod ports (`[]` default) | AgentRelease watcher (list/watch) + TokenReview (§5.8), rendered only when `leaseKeys.secretName` is set. `networkPolicy.apiServerCIDR` bounds the pre-DNAT `:443` allow (strictly validated IPv4/IPv6 CIDR; catch-all prefix-length-0 entries fail unless `networkPolicy.apiserverAllowAny: true`; empty = no rule); `networkPolicy.apiserverPodPorts` adds post-DNAT pod-port TCP allows (default `[]` = no rule, fail-closed; non-empty requires CIDRs) scoped to `networkPolicy.apiserverPodCIDRs` (one `ipBlock` per strictly validated IPv4/IPv6 CIDR; pin to node/pod CIDRs; catch-all prefix-length-0 entries fail unless `networkPolicy.apiserverAllowAny: true`, never a default) for CNIs such as Calico/Canal that DNAT the Service VIP to the apiserver node/pod IP. Non-empty ports with empty CIDRs fail the render |
 | Egress | gateway → DNS | 53/853 | with rebinding defenses at the application layer (§5.6) |
+
+Provider egress is fail-closed: `providerEgress` defaults to `[]` (no
+`:443` rule; `0.0.0.0/0` is never a default). A non-empty `providerEgress`
+renders one `ipBlock` per strictly validated IPv4/IPv6 CIDR in
+`providerEgressCIDRs` on port 443, or — only with the explicit
+`providerEgressAllowAny: true` opt-in — the any-destination `to: []` `:443`
+rule (which takes precedence over and ignores `providerEgressCIDRs`).
+Non-empty `providerEgress` with neither configured fails the render.
+Catch-all means prefix length 0 for either family (`0.0.0.0/0`, `::/0`,
+`10.0.0.0/0`, ...), detected semantically rather than by exact string;
+catch-all entries are refused in `providerEgressCIDRs` unless
+`providerEgressAllowAny: true`. Chart CIDRs are strictly validated: IPv4
+four decimal octets 0–255 with prefix 0–32; IPv6 1–4 hex-digit groups, at
+most one `::`, exactly 8 groups without `::` or fewer than 8 with it,
+prefix 0–128; no whitespace or zone. `providerEgressAllowAny` must be a
+boolean (a string `"true"` fails the render).
 
 Post-DNAT apiserver egress: NetworkPolicies match after kube-proxy DNAT, so
 on Calico/Canal/RKE2 the `kubernetes.default:443` Service VIP becomes the
-apiserver node/pod IP and port (6443 by default). `networkPolicy.apiServerCIDR`
+apiserver node/pod IP and port (commonly 6443). `networkPolicy.apiServerCIDR`
 is the pre-DNAT CIDR convention; `networkPolicy.apiserverPodPorts` supplies
-the post-DNAT ports (fleet and operator use the same knob) and
-`networkPolicy.apiserverPodCIDRs` the destination scope (one `ipBlock` per
-IPv4/IPv6 CIDR; production should pin node/pod CIDRs, while `[0.0.0.0/0]`
-or `::/0` is an explicit any-destination opt-in). Both render under the same
-`leaseKeys.secretName` gate as the watcher/TokenReview path. A non-empty
-port list with no CIDRs fails the render, and falsey scalar port values
-(`0`, `false`, `""`) fail validation.
+the post-DNAT ports (default `[]` — no rule; fleet and operator use the same
+knob) and `networkPolicy.apiserverPodCIDRs` the destination scope (one
+`ipBlock` per strictly validated IPv4/IPv6 CIDR; production should pin
+node/pod CIDRs). Catch-all entries (prefix length 0) in either apiserver CIDR
+fail the render unless the explicit `networkPolicy.apiserverAllowAny: true`
+opt-in is set (boolean only; a string `"true"` fails); it only permits
+catch-all entries and never emits a rule for an empty list. Both render
+under the same `leaseKeys.secretName` gate as the watcher/TokenReview path.
+A non-empty port list with no CIDRs fails the render, and falsey scalar port
+values (`0`, `false`, `""`) fail validation.
 
 In agent namespaces (rendered by the adapter, both paths): agent pods → DNS + Gateway Service + in-cluster MCP allowlist destinations (§7.3). Nothing else.
 
@@ -689,9 +708,9 @@ In agent namespaces (rendered by the adapter, both paths): agent pods → DNS + 
 
 ## 9. Deployment and operations
 
-- **Image/runtime:** `ghcr.io/weftplane/weftplane-gateway` (Go 1.27), multi-arch, cosign-signed (keyless) with an SPDX JSON SBOM generated and attested by `.github/workflows/release.yml`. Ports `8443` (agent TLS), `9443` (internal mTLS), `8081` (ops). Resources baseline: requests 500 m/512 Mi, limits 2 CPU/1 Gi (proxy-heavy); HPA (`autoscaling/v2`, enabled by default, min 2 / max 10, target CPU 70%) with `autoscaling.extraMetrics` passthrough for custom metrics (e.g. an operator-supplied in-flight-streams adapter; none ships built in); PDB `minAvailable: 1`.
+- **Image/runtime:** `ghcr.io/weftplane/weftplane-gateway` (Go 1.27), multi-arch, cosign-signed (keyless) with SPDX JSON SBOM and SLSA-lite provenance attestations (verified in-workflow). The OCI chart is keyless cosign-signed and each release creates a GitHub release with the chart package attached; both are produced by the shared `component-release.yml` workflow in `weftplane/weftplane`, invoked by `.github/workflows/release.yml`. Ports `8443` (agent TLS), `9443` (internal mTLS), `8081` (ops). Resources baseline: requests 500 m/512 Mi, limits 2 CPU/1 Gi (proxy-heavy); HPA (`autoscaling/v2`, enabled by default, min 2 / max 10, target CPU 70%) with `autoscaling.extraMetrics` passthrough for custom metrics (e.g. an operator-supplied in-flight-streams adapter; none ships built in); PDB `minAvailable: 1`.
 - **Topologies:** T0/T1 — in `weftplane-system`, agent traffic in-cluster. T2/T3 — agent-facing `8443` published via TCP/TLS-passthrough ingress; provider egress may route through an enterprise proxy (configurable per adapter; air-gapped installs use mirrored/private endpoints only).
-- **Config/feature flags (chart values):** TLS/keys/Postgres/Gate/Lens wiring; wired rate-limit defaults (`rateLimits.exchangePerCaller`, `concurrentPerRelease`, `concurrentPerWorkspace`); `a2aPeers`; provider egress NetworkPolicy values. Provider enablement, per-provider key/vault refs, price-table source, workspace-default budget override source, and provider base-URL overrides remain design targets (§11); provider keys today resolve from `WFP_PROVIDER_KEY_*` env, not chart-rendered Secrets. Feature flags are chart values rendered as env, not a platform `FeatureFlag` ConfigMap read: `features.mcpProxy` → `WFP_FEATURE_MCP_PROXY`, `features.a2a` → `WFP_FEATURE_A2A` (both default on; `false` → 501), and `features.directPath` → `WFP_FEATURE_DIRECT_PATH` (read/logged only — the Gateway never proxies direct-mode documents; Gate/Operator own direct-path rendering and Gate packs can deny it). `bodyCaptureDefault` is reserved/no-op: usage records carry no bodies and no body-capture path exists. The rate-limit buckets not marked wired in §7.5 (`modelPer*`, `modelTokensPerMinute`, `mcpPer*`, `a2aPerWorkspace`) are reserved values not yet consumed. `core.url` is reserved (no decision events are pushed).
+- **Config/feature flags (chart values):** TLS/keys/Postgres/Gate/Lens wiring; wired rate-limit defaults (`rateLimits.exchangePerCaller`, `concurrentPerRelease`, `concurrentPerWorkspace`); `a2aPeers`; fail-closed provider egress NetworkPolicy values (`providerEgress`, `providerEgressCIDRs`, `providerEgressAllowAny`); `image.digest` (`sha256:<64 hex>` pins `repository@digest`, malformed digests fail the render); `networkPolicy.apiServerCIDR`, `apiserverPodPorts` (default `[]`), `apiserverPodCIDRs` (default `[]`), `apiserverAllowAny` (default `false`; catch-all CIDR opt-in for the apiserver lists). Provider enablement, per-provider key/vault refs, price-table source, workspace-default budget override source, and provider base-URL overrides remain design targets (§11); provider keys today resolve from `WFP_PROVIDER_KEY_*` env, not chart-rendered Secrets. Feature flags are chart values rendered as env, not a platform `FeatureFlag` ConfigMap read: `features.mcpProxy` → `WFP_FEATURE_MCP_PROXY`, `features.a2a` → `WFP_FEATURE_A2A` (both default on; `false` → 501), and `features.directPath` → `WFP_FEATURE_DIRECT_PATH` (read/logged only — the Gateway never proxies direct-mode documents; Gate/Operator own direct-path rendering and Gate packs can deny it). `bodyCaptureDefault` is reserved/no-op: usage records carry no bodies and no body-capture path exists. The rate-limit buckets not marked wired in §7.5 (`modelPer*`, `modelTokensPerMinute`, `mcpPer*`, `a2aPerWorkspace`) are reserved values not yet consumed. `core.url` is reserved (no decision events are pushed).
 - **Ops endpoints:** `/healthz` (process up), `/readyz` (503 unless at least one adapter is compiled in; when wired, also requires the Gate policy-pull probe and the Postgres gateway-schema ping — unset integrations are skipped), `/metrics` — current exporter: usage flush/emit errors, redaction-scrub count, Lens ingest rejects, durable outbox backlog, and budget counters — accepted reservations (`weftplane_gateway_budget_reservations_total`), degraded reservations (`weftplane_gateway_budget_degraded_total`), denials by reason (`weftplane_gateway_budget_denied_total{reason="exceeded|unavailable|rate_limited"}`), and durable persist errors by operation (`weftplane_gateway_budget_persist_errors_total{operation="reserve|reconcile|release"}`). Proxy latency histograms, budget denials by scope, breaker states, and per-class deny counters (SSRF blocks are a paged alert) are reserved (not yet exported).
 - **Runbooks:** breaker open on a provider (failover ordering check); usage flush backlog (Lens ingest health); lease-refresh failures (Operator↔Gateway connectivity); price-table staleness alert (once price tables are wired, §11 #2).
 

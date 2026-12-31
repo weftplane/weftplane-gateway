@@ -1,116 +1,29 @@
 name: release
 
-# Build and push the container image to GHCR on version tags, then sign
-# the pushed digest keyless with cosign and attach an SPDX JSON SBOM
-# attestation (design-gateway.md §9 supply-chain posture).
+# Thin caller for the shared component release workflow in weftplane/weftplane.
+# Pinned to the full commit SHA of the shared workflow in weftplane/weftplane
+# (tag release-actions-v1 points at this commit); reusable_ref matches the
+# uses: SHA for the cosign reusable-workflow identity fallback.
+# Supply chain: keyless cosign image signing, SPDX JSON SBOM + SLSA-lite
+# provenance attestations (verified in-workflow), OCI chart signing, and a
+# GitHub release with the chart package attached.
 on:
   push:
     tags: ["v*"]
 
-env:
-  IMAGE: ghcr.io/weftplane/weftplane-gateway
-
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  build-push:
-    runs-on: ubuntu-latest
+  release:
     permissions:
-      contents: read
+      actions: read
+      contents: write
       packages: write
-      id-token: write # cosign keyless OIDC (Fulcio/Rekor)
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push image
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          # §7.8 multi-arch parity with operator (D-op-14): BUILDPLATFORM
-          # builders keep it emulation-free.
-          platforms: linux/amd64,linux/arm64
-          push: true
-          # Bare-semver tags belong to the OCI chart (same-name GHCR package
-          # shares one tag namespace — images push v-tags + latest only).
-          tags: |
-            ghcr.io/weftplane/weftplane-gateway:${{ github.ref_name }}
-            ghcr.io/weftplane/weftplane-gateway:latest
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign image digest (cosign keyless)
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
-
-      - name: Generate image SBOM (SPDX JSON)
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: ghcr.io/weftplane/weftplane-gateway@${{ steps.build.outputs.digest }}
-          format: spdx-json
-          output-file: sbom.spdx.json
-          registry-username: ${{ github.actor }}
-          registry-password: ${{ secrets.GITHUB_TOKEN }}
-          upload-artifact: false
-          upload-release-assets: false
-
-      - name: Attest SBOM (cosign)
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
-
-      - name: Verify signature and SBOM attestation
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          CERT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
-        run: |
-          cosign verify \
-            --certificate-identity "${CERT_IDENTITY}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "${IMAGE}@${DIGEST}"
-          cosign verify-attestation \
-            --type spdxjson \
-            --certificate-identity "${CERT_IDENTITY}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "${IMAGE}@${DIGEST}"
-
-  publish-chart:
-    name: Publish Helm chart to GHCR (OCI)
-    needs: build-push
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Helm
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
-
-      - name: Log in to GHCR
-        run: |
-          echo "${GH_TOKEN}" | helm registry login ghcr.io --username "$GH_USER" --password-stdin
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_USER: ${{ github.actor }}
-
-      - name: Package and push chart
-        run: |
-          set -euo pipefail
-          ver="${GITHUB_REF_NAME#v}"
-          helm lint chart
-          helm package chart --version "$ver" --app-version "$ver"
-          helm push "weftplane-gateway-${ver}.tgz" "oci://ghcr.io/weftplane"
+      id-token: write
+    uses: weftplane/weftplane/.github/workflows/component-release.yml@478230ffa4bb145b304f2a75dc31d07c06441251
+    with:
+      reusable_ref: "478230ffa4bb145b304f2a75dc31d07c06441251"
+      images: '[{"name":"weftplane-gateway","repository":"ghcr.io/weftplane/weftplane-gateway","context":".","dockerfile":"Dockerfile","target":"","platforms":"linux/amd64,linux/arm64","latest":true,"short_sha_tag":false}]'
+      charts: '[{"path":"chart","name":"weftplane-gateway","deps":false,"lint_args":"","template_args":"","digest_image":"weftplane-gateway"}]'
+      create_release: true

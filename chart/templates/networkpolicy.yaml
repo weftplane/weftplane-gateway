@@ -1,4 +1,13 @@
+{{- if not (kindIs "bool" .Values.networkPolicy.enabled) }}
+{{- fail (printf "weftplane-gateway: networkPolicy.enabled must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.enabled)) }}
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
+{{- if not (kindIs "bool" .Values.networkPolicy.apiserverAllowAny) }}
+{{- fail (printf "weftplane-gateway: networkPolicy.apiserverAllowAny must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.apiserverAllowAny)) }}
+{{- end }}
+{{- if not (kindIs "bool" .Values.providerEgressAllowAny) }}
+{{- fail (printf "weftplane-gateway: providerEgressAllowAny must be a boolean (true/false), got %s" (kindOf .Values.providerEgressAllowAny)) }}
+{{- end }}
 {{- /* §7.7: default-deny both directions, explicit allows only. Egress to
       the platform dependencies (gate/core/lens/postgres) is opened toward
       the namespaces in networkPolicy.gateCoreEgressNamespaces (default
@@ -6,11 +15,21 @@
       (NetworkPolicy cannot express DNS names; the namespace is the
       boundary the design names). Gate policy pull is the only wired
       Gate/Core dial today (core.url is reserved). Provider egress per
-      §7.7 renders a single any-destination :443 allow rule when
-      .Values.providerEgress is non-empty (the listed hosts are not
-      parsed); DNS always. Ingress: agent namespaces (labeled) → :8443;
-      weftplane-system (operator lease refresh, §5.8; Core teardown admin,
-      §5.5) → :9443. */}}
+      §7.7 is fail-closed: empty providerEgress (default) renders no rule;
+      a non-empty providerEgress requires explicit providerEgressCIDRs
+      (one ipBlock per validated CIDR, port 443) or the explicit
+      providerEgressAllowAny=true opt-in (any-destination to: [] port 443);
+      DNS always. Apiserver CIDRs (apiServerCIDR, apiserverPodCIDRs) and
+      providerEgressCIDRs are strictly validated; catch-all (prefix length
+      0) entries fail unless the matching allowAny bool is true and does
+      not create a rule for an empty list. Ingress: agent namespaces
+      (labeled) → :8443; weftplane-system (operator lease refresh, §5.8;
+      Core teardown admin, §5.5) → :9443. */}}
+{{- $_ := include "weftplane-gateway.apiserverPodCIDRs" . -}}
+{{- $_ := include "weftplane-gateway.providerEgressCIDRs" . -}}
+{{- if .Values.networkPolicy.apiServerCIDR }}
+{{- $_ := include "weftplane-gateway.apiServerCIDR" . -}}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -117,12 +136,13 @@ spec:
     {{- end }}
     {{- end }}
     {{- if and .Values.leaseKeys.secretName .Values.networkPolicy.apiServerCIDR }}
+    {{- $apiServerCIDR := include "weftplane-gateway.apiServerCIDR" . }}
     # kube-apiserver: the AgentRelease watcher (list/watch) and the
     # TokenReview calls ride 443 to the pre-DNAT control-plane Service VIP
     # (§5.8). apiServerCIDR is the operator/fleet CIDR convention.
     - to:
         - ipBlock:
-            cidr: {{ .Values.networkPolicy.apiServerCIDR | quote }}
+            cidr: {{ $apiServerCIDR | quote }}
       ports:
         - port: 443
           protocol: TCP
@@ -132,11 +152,11 @@ spec:
     {{- if $podPorts }}
     {{- $podCIDRs := include "weftplane-gateway.apiserverPodCIDRs" . | fromJsonArray }}
     {{- if not $podCIDRs }}
-    {{- fail "weftplane-gateway: networkPolicy.apiserverPodPorts is set but networkPolicy.apiserverPodCIDRs is empty; set apiserverPodCIDRs to the cluster apiserver node/pod CIDR(s) (or explicitly [0.0.0.0/0]), or set apiserverPodPorts: [] to omit the post-DNAT rule" }}
+    {{- fail "weftplane-gateway: networkPolicy.apiserverPodPorts is set but networkPolicy.apiserverPodCIDRs is empty; set apiserverPodCIDRs to the cluster apiserver node/pod CIDR(s), or set apiserverPodPorts: [] to omit the post-DNAT rule" }}
     {{- end }}
     # Post-DNAT CNIs (Calico/Canal/RKE2) see the apiserver pod/node IP and
     # port after kube-proxy DNATs the Service VIP, not 443. Each CIDR is an
-    # explicit destination; pin node/pod CIDRs ([0.0.0.0/0] is an opt-in).
+    # explicit destination; pin node/pod CIDRs.
     - to:
         {{- range $podCIDRs }}
         - ipBlock:
@@ -149,14 +169,31 @@ spec:
         {{- end }}
     {{- end }}
     {{- end }}
-    {{- with .Values.providerEgress }}
-    # providerEgress is not a per-host allowlist: the listed hosts are not
-    # parsed. Any non-empty value renders an any-destination :443 allow;
-    # empty disables the rule. Use an egress proxy/cluster policy to
-    # narrow provider access.
+    {{- if .Values.providerEgress }}
+    {{- $providerCIDRs := include "weftplane-gateway.providerEgressCIDRs" . | fromJsonArray }}
+    {{- if .Values.providerEgressAllowAny }}
+    # WARNING: providerEgressAllowAny=true renders an any-destination :443
+    # allow for provider traffic. This is an explicit opt-in for environments
+    # that cannot pin provider IPs; providerEgressCIDRs is ignored in this
+    # mode. Prefer pinning providerEgressCIDRs.
     - to: []
       ports:
         - port: 443
           protocol: TCP
+    {{- else if $providerCIDRs }}
+    # Provider API egress on :443, destination-pinned by providerEgressCIDRs
+    # (one ipBlock per validated IPv4/IPv6 CIDR). providerEgress entries are
+    # informational only (the hosts are not parsed).
+    - to:
+        {{- range $providerCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - port: 443
+          protocol: TCP
+    {{- else }}
+    {{- fail "weftplane-gateway: providerEgress is set but neither providerEgressCIDRs nor providerEgressAllowAny=true is configured; pin providerEgressCIDRs to the provider IP CIDR(s) on :443, or explicitly opt into any-destination provider egress with providerEgressAllowAny: true" }}
+    {{- end }}
     {{- end }}
 {{- end }}
